@@ -1,0 +1,67 @@
+import { execFileSync } from "node:child_process";
+import type { ImageRenderProtocol, TerminalCapabilities } from "@opentui/core";
+import type { PluginContext } from "../types.js";
+
+export type OfficeRenderMode =
+  | { kind: "kitty-tmux-placeholder" }
+  | { kind: "native-image"; protocol: ImageRenderProtocol };
+
+function isImageProtocol(value: unknown): value is ImageRenderProtocol {
+  return value === "kitty" || value === "sixel" || value === "blocks";
+}
+
+export function detectTmuxPassthrough(): boolean {
+  try {
+    const out = execFileSync("tmux", ["show-option", "-gv", "allow-passthrough"], {
+      encoding: "utf8",
+      timeout: 250,
+    }).trim();
+    return out === "on" || out === "all";
+  } catch {
+    return false;
+  }
+}
+
+export function selectOfficeRenderMode(input: {
+  capabilities: TerminalCapabilities | null | undefined;
+  env: Record<string, string | undefined>;
+  optionProtocol?: unknown;
+  tmuxPassthrough: boolean;
+}): OfficeRenderMode {
+  if (isImageProtocol(input.optionProtocol)) {
+    return { kind: "native-image", protocol: input.optionProtocol };
+  }
+
+  if (input.capabilities?.image_protocol && input.capabilities.image_protocol !== "auto") {
+    return { kind: "native-image", protocol: "auto" };
+  }
+
+  if (input.capabilities?.multiplexer === "tmux" || Boolean(input.env.TMUX)) {
+    const kittyCapableOuter = Boolean(
+      input.capabilities?.kitty_graphics ||
+        input.env.KITTY_WINDOW_ID ||
+        input.env.GHOSTTY_RESOURCES_DIR ||
+        input.env.WEZTERM_PANE ||
+        input.env.TERM_PROGRAM === "WezTerm" ||
+        input.env.TERM_PROGRAM === "ghostty"
+    );
+    if (kittyCapableOuter && input.tmuxPassthrough) {
+      return { kind: "kitty-tmux-placeholder" };
+    }
+    return { kind: "native-image", protocol: "auto" };
+  }
+
+  return { kind: "native-image", protocol: "auto" };
+}
+
+export function resolveOfficeRenderMode(ctx: PluginContext): OfficeRenderMode {
+  const capabilities = ctx.renderer.capabilities;
+  const inTmux = capabilities?.multiplexer === "tmux" || Boolean(process.env.TMUX);
+  const tmuxPassthrough = inTmux ? detectTmuxPassthrough() : false;
+  return selectOfficeRenderMode({
+    capabilities,
+    env: process.env,
+    optionProtocol: ctx.options?.imageProtocol,
+    tmuxPassthrough,
+  });
+}

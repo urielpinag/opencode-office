@@ -1,0 +1,46 @@
+{
+  "name": "opencode-office",
+  "version": "0.1.0",
+  "description": "Real-time pixel-art visualization of sessions, buildings, and agents for OpenCode v2",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    "./tui": {
+      "import": "./dist/tui.js",
+      "types": "./dist/tui.d.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "assets",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "assets:build": "node scripts/generate-assets.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/test.mjs",
+    "install:local": "node scripts/install.mjs",
+    "uninstall:local": "node scripts/uninstall.mjs"
+  },
+  "peerDependencies": {
+    "@opencode/plugin": "^2.4.5",
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "devDependencies": {
+    "@babel/core": "^7.26.0",
+    "@babel/preset-typescript": "^7.26.0",
+    "@opencode/client": "2.4.5",
+    "@opencode/plugin": "2.4.5",
+    "@opencode/theme": "2.4.5",
+    "@opentui/core": "0.9.17",
+    "@opentui/solid": "0.9.17",
+    "@types/node": "^22.0.0",
+    "babel-preset-solid": "^1.9.16",
+    "esbuild": "^0.25.0",
+    "solid-js": "^1.9.16",
+    "typescript": "^5.8.2"
+  }
+}
