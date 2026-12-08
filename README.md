@@ -6,7 +6,8 @@ Real-time **isometric pixel-art** office visualization and session controller fo
 
 - **Plugin API:** `@opencode/plugin/tui` (OpenCode v2)
 - **TUI / UI:** `@opentui/solid` + `solid-js` (universal JSX)
-- **Isometric Pixel-Art Renderer:** `320×176` RGBA isometric engine rendered via OpenTUI `NativeImagePool` + `<image protocol="auto">` (Kitty Graphics in Kitty/tmux, automatic half-block fallback in Alacritty and other terminals)
+- **Isometric Pixel-Art Renderer:** `576×240` panoramic floors + `36×44` animated role sprites (`assets/`), composited in pure RGBA8 and rendered via Kitty Unicode Placeholders (`t=f` inside `tmux` with `allow-passthrough on`) or native `<image>` (`blocks` fallback behind modals and non-Kitty terminals)
+- **Office Environments:** `/office theme` or `/office <startup-loft | executive-suite | cyber-ops>` (persisted in `office-settings`)
 
 > **Kitty + tmux tip:** Add `set -g allow-passthrough on` to your `~/.tmux.conf` so Kitty Graphics pass through tmux at full pixel resolution.
 
@@ -31,8 +32,8 @@ Real-time **isometric pixel-art** office visualization and session controller fo
 | `i` / `p` | Prompt selected agent/invocation (inline or modal if collapsed) |
 | `I` (`Shift+I`) | Prompt root session |
 | `a` / `A` / `r` | Allow permission once / always / reject |
-| `x` | Close (archive) selected session |
-| `s` | Interrupt (stop) running session |
+| `x` | Close (archive) selected session (with confirmation) |
+| `s` | Interrupt (stop) running session (with confirmation) |
 | `D` (`Shift+D`) | Permanently delete session (with confirmation) |
 | `Enter` | Jump straight to the selected session |
 | `Esc` / `q` | Return to the previous view |

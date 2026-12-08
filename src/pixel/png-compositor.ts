@@ -2,14 +2,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { NativeImage, type ResourceContext } from "@opentui/core";
-import type { AgentActivity, OfficeFloor } from "../types.js";
+import type { OfficeFloor } from "../types.js";
+import {
+  OfficeAnimator,
+  type AnimatedAgentPose,
+  type AnimatedSceneSample,
+} from "./animator.js";
 import {
   ASSET_HEIGHT,
   ASSET_WIDTH,
   FLOOR_ASSETS,
   getFloorAssetById,
-  resolveAgentPlacements,
   type FloorAssetId,
+  type FloorAssetInfo,
 } from "./asset-layout.js";
 
 export interface RgbaImage {
@@ -33,26 +38,16 @@ export function resolveAssetsDir(): string | undefined {
   return undefined;
 }
 
-function bubbleFileForActivity(
-  activity: AgentActivity,
-  phase: number,
-  frame: number
-): string | undefined {
-  switch (activity) {
-    case "waiting_permission":
-      return `perm-${(frame % 2) + 1}.png`;
-    case "waiting_form":
-      return `question-${(frame % 2) + 1}.png`;
-    case "editing":
-    case "running":
-    case "reading":
-    case "searching":
-      return `work-${(phase % 3) + 1}.png`;
-    case "thinking":
-      return `think-${(phase % 3) + 1}.png`;
-    case "idle":
-      return `sleep-${(phase % 3) + 1}.png`;
+/**
+ * Fast 32-bit FNV-1a hash over an RGBA buffer for deterministic golden tests.
+ */
+export function hashRgbaFnv1a(data: Uint8Array): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < data.length; i++) {
+    hash ^= data[i];
+    hash = Math.imul(hash, 0x01000193);
   }
+  return hash >>> 0;
 }
 
 /**
@@ -116,10 +111,91 @@ export function blitRgbaSourceOver(
   }
 }
 
+export interface ComposeSceneRgbaParams {
+  bg: RgbaImage;
+  dst: Uint8Array;
+  poses: readonly AnimatedAgentPose[];
+  selectedAgentIndex: number;
+  contactShadow?: RgbaImage;
+  selectRing?: RgbaImage;
+  selectArrow?: RgbaImage;
+  loadSprite: (file: string, fallback: string) => RgbaImage | undefined;
+  loadBubble: (file: string) => RgbaImage | undefined;
+}
+
+/**
+ * Pure scene compositor: copies the floor background into `dst` and composites
+ * grounded contact shadows, selection rings, z-ordered sprites, and readable
+ * per-activity bubbles. Testable without native OpenTUI FFI.
+ */
+export function composeSceneRgba(params: ComposeSceneRgbaParams): RgbaImage {
+  const { bg, dst, poses, selectedAgentIndex } = params;
+  dst.set(bg.data);
+
+  for (const p of poses) {
+    const isSelected = p.idx === selectedAgentIndex;
+    const spriteY = p.y + p.bobY;
+
+    if (params.contactShadow) {
+      blitRgbaSourceOver(
+        dst,
+        bg.width,
+        bg.height,
+        params.contactShadow,
+        p.x + 3,
+        p.y + 37
+      );
+    }
+
+    if (isSelected && params.selectRing) {
+      blitRgbaSourceOver(
+        dst,
+        bg.width,
+        bg.height,
+        params.selectRing,
+        p.x + 1,
+        p.y + 34
+      );
+    }
+
+    const spriteImg = params.loadSprite(p.spriteFile, p.fallbackSpriteFile);
+    if (spriteImg) {
+      blitRgbaSourceOver(dst, bg.width, bg.height, spriteImg, p.x, spriteY);
+    }
+
+    if (isSelected && params.selectArrow) {
+      blitRgbaSourceOver(
+        dst,
+        bg.width,
+        bg.height,
+        params.selectArrow,
+        p.x + 10,
+        Math.max(1, spriteY - 11)
+      );
+    }
+
+    const bubbleImg =
+      params.loadBubble(p.bubbleFile) ?? params.loadBubble("work-1.png");
+    if (bubbleImg) {
+      const top = Math.max(
+        1,
+        spriteY - 17 - (isSelected ? 11 : 0) + p.bubbleRise
+      );
+      blitRgbaSourceOver(dst, bg.width, bg.height, bubbleImg, p.x + 6, top);
+    }
+  }
+
+  return {
+    width: bg.width,
+    height: bg.height,
+    data: dst,
+  };
+}
+
 /**
  * Composites pre-rendered Kairosoft-style isometric office floors, animated
- * role-matched agent sprites, sleeping/working bubbles, and selection highlights
- * into a reusable RGBA8 buffer with zero per-frame native image allocations.
+ * role-matched agent sprites, grounded contact shadows, and readable bubbles
+ * into a reusable RGBA8 buffer with zero per-frame native allocations.
  */
 export class PngOfficeCompositor {
   private readonly owner: ResourceContext;
@@ -162,83 +238,49 @@ export class PngOfficeCompositor {
     }
   }
 
-  composeRgba(
-    floor: OfficeFloor,
-    options: { frame: number; selectedAgentIndex: number; themeId?: FloorAssetId }
+  composeRgbaFromSample(
+    floorInfo: FloorAssetInfo,
+    sample: AnimatedSceneSample,
+    selectedAgentIndex: number
   ): RgbaImage | null {
     if (this.disposed) return null;
 
-    const floorInfo = getFloorAssetById(options.themeId);
     const bg = this.loadRgba(path.join("floors", floorInfo.file));
     if (!bg) return null;
 
     if (this.frameBuf.length !== bg.data.length) {
       this.frameBuf = new Uint8Array(bg.data.length);
     }
-    this.frameBuf.set(bg.data);
 
-    const placements = resolveAgentPlacements(floorInfo, floor.agents);
-    placements.sort((a, b) => a.y - b.y);
+    return composeSceneRgba({
+      bg,
+      dst: this.frameBuf,
+      poses: sample.poses,
+      selectedAgentIndex,
+      contactShadow: this.loadRgba(path.join("ui", "contact-shadow.png")),
+      selectRing: this.loadRgba(path.join("ui", "select-ring.png")),
+      selectArrow: this.loadRgba(path.join("ui", `select-arrow-${sample.arrowFrame}.png`)),
+      loadSprite: (file, fallback) =>
+        this.loadRgba(path.join("sprites", file)) ??
+        this.loadRgba(path.join("sprites", fallback)),
+      loadBubble: (file) => this.loadRgba(path.join("ui", file)),
+    });
+  }
 
-    const ringImg = this.loadRgba(path.join("ui", "select-ring.png"));
-    const arrowImg = this.loadRgba(
-      path.join("ui", `select-arrow-${(options.frame % 2) + 1}.png`)
+  composeRgba(
+    floor: OfficeFloor,
+    options: { frame: number; selectedAgentIndex: number; themeId?: FloorAssetId }
+  ): RgbaImage | null {
+    const floorInfo = getFloorAssetById(options.themeId);
+    const stateless = new OfficeAnimator(0);
+    const sample = stateless.sample(
+      `${floor.rootSessionID}:${floorInfo.id}`,
+      floorInfo,
+      floor.agents,
+      options.selectedAgentIndex,
+      options.frame * 500
     );
-
-    for (const p of placements) {
-      const agent = floor.agents[p.idx];
-      const phase = (options.frame + p.idx) % 6;
-      const isSelected = p.idx === options.selectedAgentIndex;
-
-      if (isSelected && ringImg) {
-        blitRgbaSourceOver(this.frameBuf, bg.width, bg.height, ringImg, p.x + 2, p.y + 35);
-      }
-
-      const spriteFile = p.isWorking
-        ? `${p.roleKey}-work-${(options.frame + p.idx) % 2 === 0 ? 1 : 2}.png`
-        : `${p.roleKey}-idle-${phase < 3 ? 1 : 2}.png`;
-      const fallbackFile = p.isWorking
-        ? `default-work-${(options.frame + p.idx) % 2 === 0 ? 1 : 2}.png`
-        : `default-idle-${phase < 3 ? 1 : 2}.png`;
-
-      const spriteImg =
-        this.loadRgba(path.join("sprites", spriteFile)) ??
-        this.loadRgba(path.join("sprites", fallbackFile));
-
-      if (spriteImg) {
-        blitRgbaSourceOver(this.frameBuf, bg.width, bg.height, spriteImg, p.x, p.y);
-      }
-
-      if (isSelected && arrowImg) {
-        blitRgbaSourceOver(
-          this.frameBuf,
-          bg.width,
-          bg.height,
-          arrowImg,
-          p.x + 11,
-          Math.max(1, p.y - 10)
-        );
-      }
-
-      const bubbleFile = bubbleFileForActivity(agent.activity, phase, options.frame);
-      if (bubbleFile) {
-        const bubbleImg = this.loadRgba(path.join("ui", bubbleFile));
-        if (bubbleImg) {
-          const sleepRise = agent.activity === "idle" ? -(phase % 3) : 0;
-          const top = Math.max(
-            1,
-            p.y - 14 - (isSelected ? 10 : 0) + sleepRise
-          );
-          blitRgbaSourceOver(this.frameBuf, bg.width, bg.height, bubbleImg, p.x + 8, top);
-        }
-      }
-    }
-
-    return {
-      width: bg.width,
-      height: bg.height,
-      data: this.frameBuf,
-    };
+    return this.composeRgbaFromSample(floorInfo, sample, options.selectedAgentIndex);
   }
 
   createNativeImage(rgba: RgbaImage): NativeImage | null {

@@ -2,6 +2,17 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
+import zlib from "node:zlib";
+import {
+  ACTIVITY_CLIPS,
+  DEFAULT_TWEEN_DURATION_MS,
+  IDLE_TICK_MS,
+  OfficeAnimator,
+  TWEEN_TICK_MS,
+  WORK_TICK_MS,
+  easeOutCubic,
+  getActivityClip,
+} from "../src/pixel/animator.js";
 import {
   ASSET_HEIGHT,
   ASSET_WIDTH,
@@ -15,7 +26,11 @@ import {
   resolveAgentPlacements,
 } from "../src/pixel/asset-layout.js";
 import { rgbaToHalfBlockRows } from "../src/pixel/halfblock-fallback.js";
-import { selectOfficeRenderMode } from "../src/pixel/image-protocol.js";
+import {
+  detectTmuxPassthrough,
+  resetTmuxPassthroughCache,
+  selectOfficeRenderMode,
+} from "../src/pixel/image-protocol.js";
 import {
   KITTY_DIACRITICS,
   PLACEHOLDER_CHAR,
@@ -25,7 +40,72 @@ import {
   canUseLocalFileTransfer,
   computeFittedGrid,
 } from "../src/pixel/kitty-placeholder.js";
-import { blitRgbaSourceOver } from "../src/pixel/png-compositor.js";
+import {
+  blitRgbaSourceOver,
+  composeSceneRgba,
+  hashRgbaFnv1a,
+  type RgbaImage,
+} from "../src/pixel/png-compositor.js";
+import type { AgentActivity } from "../src/types.js";
+
+function paethPredictor(a: number, b: number, c: number): number {
+  const p = a + b - c;
+  const pa = Math.abs(p - a);
+  const pb = Math.abs(p - b);
+  const pc = Math.abs(p - c);
+  if (pa <= pb && pa <= pc) return a;
+  if (pb <= pc) return b;
+  return c;
+}
+
+function decodePngRgbaNode(filePath: string): RgbaImage {
+  const buf = fs.readFileSync(filePath);
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  const colorType = buf[25];
+  assert.equal(colorType, 6, `Expected RGBA8 PNG (colorType=6) for ${filePath}`);
+
+  const idatParts: Buffer[] = [];
+  let offset = 8;
+  while (offset + 12 <= buf.length) {
+    const len = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
+    if (type === "IDAT") {
+      idatParts.push(buf.subarray(offset + 8, offset + 8 + len));
+    }
+    offset += 12 + len;
+  }
+
+  const raw = zlib.inflateSync(Buffer.concat(idatParts));
+  const stride = width * 4;
+  const out = new Uint8Array(width * height * 4);
+
+  for (let y = 0; y < height; y++) {
+    const rowIn = y * (stride + 1);
+    const filter = raw[rowIn];
+    const rowOut = y * stride;
+    const prevOut = (y - 1) * stride;
+
+    for (let x = 0; x < stride; x++) {
+      const val = raw[rowIn + 1 + x];
+      const a = x >= 4 ? out[rowOut + x - 4] : 0;
+      const b = y > 0 ? out[prevOut + x] : 0;
+      const c = y > 0 && x >= 4 ? out[prevOut + x - 4] : 0;
+
+      let recon: number;
+      if (filter === 0) recon = val;
+      else if (filter === 1) recon = (val + a) & 0xff;
+      else if (filter === 2) recon = (val + b) & 0xff;
+      else if (filter === 3) recon = (val + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) recon = (val + paethPredictor(a, b, c)) & 0xff;
+      else throw new Error(`Unsupported PNG filter ${filter}`);
+
+      out[rowOut + x] = recon;
+    }
+  }
+
+  return { width, height, data: out };
+}
 
 test("getFloorAssetById and parseFloorThemeArg resolve valid environments and aliases", () => {
   assert.equal(ASSET_WIDTH, 576);
@@ -327,4 +407,203 @@ test("blitRgbaSourceOver handles transparent, opaque, semi-transparent, and clip
   assert.ok(dst[blendedIdx] > 140 && dst[blendedIdx] < 160);
   assert.ok(dst[blendedIdx + 1] > 40 && dst[blendedIdx + 1] < 60);
   assert.equal(dst[blendedIdx + 3], 255);
+});
+
+test("ACTIVITY_CLIPS covers all 8 AgentActivity variants and every UI asset exists", () => {
+  const activities: AgentActivity[] = [
+    "idle",
+    "thinking",
+    "reading",
+    "editing",
+    "running",
+    "searching",
+    "waiting_permission",
+    "waiting_form",
+  ];
+  const uiDir = path.resolve(process.cwd(), "assets", "ui");
+  assert.ok(fs.existsSync(path.join(uiDir, "contact-shadow.png")));
+
+  for (const act of activities) {
+    const clip = getActivityClip(act);
+    assert.equal(clip, ACTIVITY_CLIPS[act]);
+    for (let i = 1; i <= clip.bubbleFrameCount; i++) {
+      const file = path.join(uiDir, `${clip.bubblePrefix}-${i}.png`);
+      assert.ok(fs.existsSync(file), `Missing UI bubble frame: ${file}`);
+    }
+  }
+});
+
+test("OfficeAnimator smoothly tweens between lounge and desk, sorts z-order, and preserves dirty poseKey", () => {
+  const animator = new OfficeAnimator(DEFAULT_TWEEN_DURATION_MS);
+  const floorInfo = getFloorAssetById("startup-loft");
+
+  const s0 = animator.sample(
+    "sess1:startup-loft",
+    floorInfo,
+    [{ id: "a1", name: "implementer", activity: "idle" }],
+    0,
+    1000
+  );
+  assert.equal(s0.hasActiveTweens, false);
+  assert.equal(s0.recommendedIntervalMs, IDLE_TICK_MS);
+  assert.equal(s0.poses[0].x, floorInfo.loungeSlots[0].x);
+  assert.equal(s0.poses[0].y, floorInfo.loungeSlots[0].y);
+
+  // Dirty-check: identical timestamp window returns identical poseKey
+  const s0Same = animator.sample(
+    "sess1:startup-loft",
+    floorInfo,
+    [{ id: "a1", name: "implementer", activity: "idle" }],
+    0,
+    1050
+  );
+  assert.equal(s0.poseKey, s0Same.poseKey);
+
+  // Transition idle -> editing starts walk tween at t=1230, mid-walk at t=1460
+  assert.ok(easeOutCubic(0.5) > 0.5);
+  const startTween = animator.sample(
+    "sess1:startup-loft",
+    floorInfo,
+    [{ id: "a1", name: "implementer", activity: "editing" }],
+    0,
+    1230
+  );
+  assert.equal(startTween.hasActiveTweens, true);
+  assert.equal(startTween.recommendedIntervalMs, TWEEN_TICK_MS);
+
+  const mid = animator.sample(
+    "sess1:startup-loft",
+    floorInfo,
+    [{ id: "a1", name: "implementer", activity: "editing" }],
+    0,
+    1460
+  );
+  assert.equal(mid.hasActiveTweens, true);
+  assert.equal(mid.recommendedIntervalMs, TWEEN_TICK_MS);
+  assert.notEqual(mid.poses[0].x, floorInfo.loungeSlots[0].x);
+  assert.notEqual(mid.poses[0].x, floorInfo.roleDesks.implementer.x);
+
+  // After tween completes, arrives at desk at work cadence
+  const done = animator.sample(
+    "sess1:startup-loft",
+    floorInfo,
+    [{ id: "a1", name: "implementer", activity: "editing" }],
+    0,
+    1750
+  );
+  assert.equal(done.hasActiveTweens, false);
+  assert.equal(done.recommendedIntervalMs, WORK_TICK_MS);
+  assert.equal(done.poses[0].x, floorInfo.roleDesks.implementer.x);
+  assert.equal(done.poses[0].y, floorInfo.roleDesks.implementer.y);
+
+  // Z-order check with multiple agents
+  const multi = animator.sample(
+    "sess2:startup-loft",
+    floorInfo,
+    [
+      { id: "a1", name: "reviewer", activity: "thinking" },
+      { id: "a2", name: "orchestrator", activity: "thinking" },
+    ],
+    0,
+    2000
+  );
+  assert.ok(multi.poses[0].y <= multi.poses[1].y);
+});
+
+test("golden compositor test produces deterministic RGBA output with contact shadow", () => {
+  const assetsDir = path.resolve(process.cwd(), "assets");
+  const bg = decodePngRgbaNode(path.join(assetsDir, "floors", "startup-loft.png"));
+  const shadow = decodePngRgbaNode(path.join(assetsDir, "ui", "contact-shadow.png"));
+  const ring = decodePngRgbaNode(path.join(assetsDir, "ui", "select-ring.png"));
+  const arrow = decodePngRgbaNode(path.join(assetsDir, "ui", "select-arrow-1.png"));
+  const sprite = decodePngRgbaNode(path.join(assetsDir, "sprites", "orchestrator-work-1.png"));
+  const bubble = decodePngRgbaNode(path.join(assetsDir, "ui", "edit-1.png"));
+
+  const floorInfo = getFloorAssetById("startup-loft");
+  const animator = new OfficeAnimator(0);
+  const sample = animator.sample(
+    "golden:startup-loft",
+    floorInfo,
+    [{ id: "o1", name: "orchestrator", activity: "editing" }],
+    0,
+    1000
+  );
+
+  const dst1 = new Uint8Array(bg.data.length);
+  const dst2 = new Uint8Array(bg.data.length);
+
+  const runCompose = (dst: Uint8Array) =>
+    composeSceneRgba({
+      bg,
+      dst,
+      poses: sample.poses,
+      selectedAgentIndex: 0,
+      contactShadow: shadow,
+      selectRing: ring,
+      selectArrow: arrow,
+      loadSprite: () => sprite,
+      loadBubble: () => bubble,
+    });
+
+  runCompose(dst1);
+  runCompose(dst2);
+
+  const bgHash = hashRgbaFnv1a(bg.data);
+  const h1 = hashRgbaFnv1a(dst1);
+  const h2 = hashRgbaFnv1a(dst2);
+  assert.equal(h1, h2);
+  assert.notEqual(h1, bgHash);
+});
+
+test("all role sprites have >= 5% differing pixels between frame 1 and frame 2", () => {
+  const spritesDir = path.resolve(process.cwd(), "assets", "sprites");
+  for (const role of ROLE_KEYS) {
+    const w1 = decodePngRgbaNode(path.join(spritesDir, `${role}-work-1.png`));
+    const w2 = decodePngRgbaNode(path.join(spritesDir, `${role}-work-2.png`));
+    const i1 = decodePngRgbaNode(path.join(spritesDir, `${role}-idle-1.png`));
+    const i2 = decodePngRgbaNode(path.join(spritesDir, `${role}-idle-2.png`));
+
+    let wDiff = 0;
+    let iDiff = 0;
+    for (let k = 0; k < w1.data.length; k += 4) {
+      if (
+        w1.data[k] !== w2.data[k] ||
+        w1.data[k + 1] !== w2.data[k + 1] ||
+        w1.data[k + 2] !== w2.data[k + 2] ||
+        w1.data[k + 3] !== w2.data[k + 3]
+      ) {
+        wDiff++;
+      }
+      if (
+        i1.data[k] !== i2.data[k] ||
+        i1.data[k + 1] !== i2.data[k + 1] ||
+        i1.data[k + 2] !== i2.data[k + 2] ||
+        i1.data[k + 3] !== i2.data[k + 3]
+      ) {
+        iDiff++;
+      }
+    }
+    const totalPixels = SPRITE_WIDTH * SPRITE_HEIGHT;
+    assert.ok(wDiff / totalPixels >= 0.05, `${role} work frames too similar`);
+    assert.ok(iDiff / totalPixels >= 0.05, `${role} idle frames too similar`);
+  }
+});
+
+test("rgbaToHalfBlockRows averages semi-transparent alpha over dark backdrop", () => {
+  const rgba = new Uint8Array([
+    255, 255, 255, 0, // fully transparent -> backdrop #0f141e
+    255, 255, 255, 0,
+    255, 255, 255, 255, // opaque white -> #ffffff
+    255, 255, 255, 255,
+  ]);
+  const rows = rgbaToHalfBlockRows(rgba, 2, 2, 1, 1);
+  assert.equal(rows[0][0].fg, "#0f141e");
+  assert.equal(rows[0][0].bg, "#ffffff");
+});
+
+test("detectTmuxPassthrough caches result across calls", () => {
+  resetTmuxPassthroughCache();
+  const first = detectTmuxPassthrough();
+  const second = detectTmuxPassthrough();
+  assert.equal(first, second);
 });

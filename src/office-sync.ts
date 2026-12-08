@@ -7,6 +7,7 @@ import type {
   SessionMessageInfo,
 } from "@opencode/client";
 import type { PluginContext } from "./types.js";
+import { isRecord } from "./util.js";
 
 export interface InstancePresence {
   directory?: string;
@@ -29,8 +30,46 @@ const IDLE_POLL_MS = 12_000;
 const DEBOUNCE_MS = 500;
 const MAX_RECENT_PROJECTS = 4;
 const MAX_CONTEXT_FETCHES = 8;
+const MAX_CACHED_MESSAGE_SESSIONS = 40;
 
-function messageListSignature(msgs: readonly SessionMessageInfo[]): string {
+export function extractActiveSessionIDs(raw: unknown): Record<string, true> {
+  const activeIDs: Record<string, true> = {};
+  if (!isRecord(raw)) return activeIDs;
+  const record = isRecord(raw.data) ? raw.data : raw;
+  for (const sid of Object.keys(record)) {
+    activeIDs[sid] = true;
+  }
+  return activeIDs;
+}
+
+export function evictStaleMessageEntries(
+  messagesBySession: Record<string, SessionMessageInfo[]>,
+  lastMsgSigs: Map<string, string>,
+  keepIDs: ReadonlySet<string>,
+  maxEntries = MAX_CACHED_MESSAGE_SESSIONS
+): string[] {
+  const evicted: string[] = [];
+  for (const sid of Object.keys(messagesBySession)) {
+    if (!keepIDs.has(sid)) {
+      delete messagesBySession[sid];
+      lastMsgSigs.delete(sid);
+      evicted.push(sid);
+    }
+  }
+  const remaining = Object.keys(messagesBySession);
+  if (remaining.length > maxEntries) {
+    const excess = remaining.length - maxEntries;
+    for (let i = 0; i < excess; i++) {
+      const sid = remaining[i];
+      delete messagesBySession[sid];
+      lastMsgSigs.delete(sid);
+      evicted.push(sid);
+    }
+  }
+  return evicted;
+}
+
+export function messageListSignature(msgs: readonly SessionMessageInfo[]): string {
   const len = msgs.length;
   if (len === 0) return "0";
   const last = msgs[len - 1];
@@ -109,9 +148,18 @@ export async function fetchSessionContext(
   }
 }
 
-export function startOfficeSync(ctx: PluginContext): () => void {
+export interface StartOfficeSyncOptions {
+  onSyncError?: (stage: string, error: unknown) => void;
+}
+
+export function startOfficeSync(
+  ctx: PluginContext,
+  options?: StartOfficeSyncOptions
+): () => void {
   const existing = controllers.get(ctx);
   if (existing) return existing.dispose;
+
+  const reportError = options?.onSyncError;
 
   const instanceID = crypto.randomUUID();
   const homeDir = normalizeDir(os.homedir());
@@ -165,8 +213,8 @@ export function startOfficeSync(ctx: PluginContext): () => void {
           lastSeen: now,
         };
       });
-    } catch {
-      // Non-fatal if storage is temporarily unavailable
+    } catch (err) {
+      reportError?.("publishPresence", err);
     }
   }
 
@@ -195,21 +243,10 @@ export function startOfficeSync(ctx: PluginContext): () => void {
         projectMap.set(p.id, p);
       }
 
-      const activeIDs: Record<string, true> = {};
-      if (activeRes.status === "fulfilled" && activeRes.value) {
-        const rawActive = activeRes.value as Record<string, unknown>;
-        const record =
-          rawActive &&
-          typeof rawActive === "object" &&
-          "data" in rawActive &&
-          rawActive.data &&
-          typeof rawActive.data === "object"
-            ? (rawActive.data as Record<string, unknown>)
-            : rawActive;
-        for (const sid of Object.keys(record)) {
-          activeIDs[sid] = true;
-        }
-      }
+      const activeIDs =
+        activeRes.status === "fulfilled"
+          ? extractActiveSessionIDs(activeRes.value)
+          : {};
 
       const peerDirs = new Set<string>();
       const peerOpenSessions = new Set<string>();
@@ -326,6 +363,18 @@ export function startOfficeSync(ctx: PluginContext): () => void {
         })
       );
 
+      const keepMessageIDs = new Set<string>([
+        ...fetchedSessions.keys(),
+        ...ctx.data.session.list().map((s) => s.id),
+        ...Object.keys(activeIDs),
+        ...peerOpenSessions,
+      ]);
+      const evictedMsgIDs = evictStaleMessageEntries(
+        messagesBySession,
+        lastMsgSigs,
+        keepMessageIDs
+      );
+
       if (disposed) return;
       lastSyncAt = Date.now();
 
@@ -360,7 +409,7 @@ export function startOfficeSync(ctx: PluginContext): () => void {
       const sessionsChanged = sessionsSig !== lastSessionsSig;
       const activeChanged = activeSig !== lastActiveSig;
       const permsChanged = permsSig !== lastPermsSig;
-      const msgsChanged = changedMsgEntries.length > 0;
+      const msgsChanged = changedMsgEntries.length > 0 || evictedMsgIDs.length > 0;
 
       if (
         projectsChanged ||
@@ -375,6 +424,9 @@ export function startOfficeSync(ctx: PluginContext): () => void {
           if (activeChanged) draft.activeIDs = activeIDs;
           if (permsChanged) draft.permissionsBySession = permissionsBySession;
           if (msgsChanged) {
+            for (const sid of evictedMsgIDs) {
+              delete draft.messagesBySession[sid];
+            }
             for (const [sid, msgs] of changedMsgEntries) {
               draft.messagesBySession[sid] = msgs;
             }
@@ -388,8 +440,8 @@ export function startOfficeSync(ctx: PluginContext): () => void {
           lastMsgSigs.set(sid, messageListSignature(msgs));
         }
       }
-    } catch {
-      // Keep last known snapshot on transient network/server errors
+    } catch (err) {
+      reportError?.("runSync", err);
     } finally {
       syncing = false;
       if (pendingResync && !disposed) {
@@ -474,8 +526,8 @@ export function startOfficeSync(ctx: PluginContext): () => void {
           }
           return msgs;
         }
-      } catch {
-        // Return cached snapshot if available
+      } catch (err) {
+        reportError?.("fetchContext", err);
       }
       return snapshot.messagesBySession[sessionID] ?? [];
     },

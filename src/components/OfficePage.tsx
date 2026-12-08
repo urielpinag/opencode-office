@@ -1,9 +1,10 @@
 /** @jsxImportSource @opentui/solid */
 import { CliRenderEvents, type BoxRenderable, type NativeImage, type ScrollBoxRenderable, type SyntaxStyle } from "@opentui/core";
 import { useTerminalDimensions } from "@opentui/solid";
-import { ErrorBoundary, For, Index, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
+import { ErrorBoundary, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { extractConversationBlocks, type ConversationBlock } from "../conversation.js";
 import { createOfficeSyntaxStyle } from "../markdown-style.js";
+import { createOfficeActions, getPromptTarget } from "../office-actions.js";
 import { getOfficeSettings } from "../office-settings.js";
 import {
   createOfficeBuildingsMemo,
@@ -12,6 +13,7 @@ import {
   truncate,
 } from "../office-store.js";
 import { fetchSessionContext, triggerOfficeSync } from "../office-sync.js";
+import { IDLE_TICK_MS, OfficeAnimator } from "../pixel/animator.js";
 import {
   ASSET_HEIGHT,
   ASSET_WIDTH,
@@ -26,9 +28,10 @@ import {
   type PlaceholderFrameState,
 } from "../pixel/kitty-placeholder.js";
 import { PngOfficeCompositor, type RgbaImage } from "../pixel/png-compositor.js";
-import { activityLabel, statusBadge } from "../state.js";
 import type { PluginContext, PluginRoute } from "../types.js";
+import { OfficeCanvas } from "./OfficeCanvas.js";
 import { OfficeChatPanel } from "./OfficeChatPanel.js";
+import { OfficeSidebar } from "./OfficeSidebar.js";
 
 export interface OfficePageProps {
   ctx: PluginContext;
@@ -45,7 +48,8 @@ export function OfficePage(props: OfficePageProps) {
   const [selectedFloorIdx, setSelectedFloorIdx] = createSignal(0);
   const [selectedAgentIdx, setSelectedAgentIdx] = createSignal(0);
   const [selectedInvIdx, setSelectedInvIdx] = createSignal(0);
-  const [frame, setFrame] = createSignal(0);
+  const [clockMs, setClockMs] = createSignal(Date.now());
+  const [tickIntervalMs, setTickIntervalMs] = createSignal(IDLE_TICK_MS);
   const [showChat, setShowChat] = createSignal(true);
   const [prompting, setPrompting] = createSignal(false);
   const [promptForceRoot, setPromptForceRoot] = createSignal(false);
@@ -60,6 +64,7 @@ export function OfficePage(props: OfficePageProps) {
     width: Math.max(20, (props.ctx.renderer.width || 100) - 34),
     height: Math.max(8, Math.floor(((props.ctx.renderer.height || 36) - 6) * 0.5) - 4),
   });
+
   const modalActive = createMemo(
     () =>
       dialogOpen() ||
@@ -72,6 +77,8 @@ export function OfficePage(props: OfficePageProps) {
     renderMode.kind === "kitty-tmux-placeholder"
       ? new KittyPlaceholderSession()
       : undefined;
+  const animator = new OfficeAnimator();
+
   let chatScrollRef: ScrollBoxRenderable | undefined;
   let sidebarScrollRef: ScrollBoxRenderable | undefined;
   let canvasBoxEl: BoxRenderable | undefined;
@@ -270,17 +277,13 @@ export function OfficePage(props: OfficePageProps) {
     });
   });
 
-  const hasWorkingAgent = createMemo(
-    () => selectedFloor()?.agents.some((a) => a.activity !== "idle") ?? false
-  );
-
-  // Adaptive animation cadence: brisk when working, calm when all agents are sleeping
+  // Dynamic animation clock: ~9fps during slot-walk tweens, calm when working or sleeping
   createEffect(() => {
     if (modalActive() || !windowFocused()) return;
-    const intervalMs = hasWorkingAgent() ? 650 : 1600;
+    const ms = tickIntervalMs();
     const id = setInterval(() => {
-      setFrame((f) => (f + 1) % 64);
-    }, intervalMs);
+      setClockMs(Date.now());
+    }, ms);
     onCleanup(() => clearInterval(id));
   });
 
@@ -304,7 +307,7 @@ export function OfficePage(props: OfficePageProps) {
     releaseOwnedModalImg();
   });
 
-  // Compose Atelier PNG frame for the active floor (gated by visualKey before compositing)
+  // Data-driven animation & dirty-checked PNG composition
   createEffect(() => {
     if (modalActive()) return;
     const floor = selectedFloor();
@@ -314,12 +317,15 @@ export function OfficePage(props: OfficePageProps) {
       setFrameImage(null);
       return;
     }
-    const f = frame();
+
+    const nowMs = clockMs();
     const selIdx = selectedAgentIdx();
     const themeId = settings.themeId();
-    const agentStateKey = floor.agents
-      .map((a) => `${a.name}:${a.activity}`)
-      .join(",");
+    const floorInfo = getFloorAssetById(themeId);
+    const floorKey = `${floor.rootSessionID}:${floorInfo.id}`;
+
+    const sample = animator.sample(floorKey, floorInfo, floor.agents, selIdx, nowMs);
+    setTickIntervalMs(sample.recommendedIntervalMs);
 
     if (kittySession) {
       const box = canvasBoxSize();
@@ -330,15 +336,11 @@ export function OfficePage(props: OfficePageProps) {
         ASSET_HEIGHT,
         getCellAspect()
       );
-      const visualKey = `${floor.rootSessionID}:${themeId}:${selIdx}:${cols}x${rows}:${f % 6}:${agentStateKey}`;
+      const visualKey = `${sample.poseKey}:${cols}x${rows}`;
       if (visualKey === lastVisualKey) return;
       lastVisualKey = visualKey;
 
-      const rgba = compositor.composeRgba(floor, {
-        frame: f,
-        selectedAgentIndex: selIdx,
-        themeId,
-      });
+      const rgba = compositor.composeRgbaFromSample(floorInfo, sample, selIdx);
       if (!rgba) return;
       lastRgba = rgba;
 
@@ -355,16 +357,13 @@ export function OfficePage(props: OfficePageProps) {
       return;
     }
 
-    const visualKey = `${floor.rootSessionID}:${themeId}:${selIdx}:${f % 6}:${agentStateKey}`;
-    if (visualKey === lastVisualKey) return;
-    lastVisualKey = visualKey;
+    if (sample.poseKey === lastVisualKey) return;
+    lastVisualKey = sample.poseKey;
 
-    const composed = compositor.composeFrame(floor, {
-      frame: f,
-      selectedAgentIndex: selIdx,
-      themeId,
-    });
-    setFrameImage(composed);
+    const rgba = compositor.composeRgbaFromSample(floorInfo, sample, selIdx);
+    if (!rgba) return;
+    lastRgba = rgba;
+    setFrameImage(compositor.createNativeImage(rgba));
   });
 
   const totals = createMemo(() => {
@@ -386,6 +385,22 @@ export function OfficePage(props: OfficePageProps) {
     };
   });
 
+  const actions = createOfficeActions({
+    ctx: props.ctx,
+    officeName,
+    selectedFloor,
+    selectedAgent,
+    selectedInvocation,
+    showChat,
+    busyAction,
+    setBusyAction,
+    dialogOpen,
+    setDialogOpen,
+    setPromptForceRoot,
+    setPromptText,
+    setPrompting,
+  });
+
   function goBack() {
     const target = props.returnTo;
     if (target && target.type !== "plugin") {
@@ -393,209 +408,6 @@ export function OfficePage(props: OfficePageProps) {
       return;
     }
     props.ctx.ui.router.navigate({ type: "home" });
-  }
-
-  async function resolvePermission(decision: "once" | "always" | "reject") {
-    const floor = selectedFloor();
-    const perm = floor?.permissions[0];
-    if (!perm || busyAction()) return;
-    setBusyAction(true);
-    try {
-      await props.ctx.client.permission.reply({
-        sessionID: perm.sessionID,
-        requestID: perm.id,
-        decision,
-      });
-      await props.ctx.data.session.permission.sync(perm.sessionID);
-      triggerOfficeSync(props.ctx);
-      const label =
-        decision === "once"
-          ? "Allowed (once)"
-          : decision === "always"
-            ? "Allowed always"
-            : "Rejected";
-      props.ctx.ui.toast.show({
-        title: officeName,
-        message: `${label}: ${perm.action}`,
-        variant: decision === "reject" ? "warning" : "success",
-      });
-    } catch (err) {
-      props.ctx.ui.toast.show({
-        title: "Permission error",
-        message: err instanceof Error ? err.message : String(err),
-        variant: "error",
-      });
-    } finally {
-      setBusyAction(false);
-    }
-  }
-
-  async function submitPrompt(targetSessionID: string, rawText: string) {
-    const text = rawText.trim();
-    if (!text || busyAction()) return;
-    setBusyAction(true);
-    try {
-      await props.ctx.client.session.prompt({
-        sessionID: targetSessionID,
-        text,
-      });
-      setPromptText("");
-      setPrompting(false);
-      triggerOfficeSync(props.ctx);
-      void fetchSessionContext(props.ctx, targetSessionID);
-      props.ctx.ui.toast.show({
-        title: officeName,
-        message: "Prompt sent",
-        variant: "success",
-      });
-    } catch (err) {
-      props.ctx.ui.toast.show({
-        title: "Prompt error",
-        message: err instanceof Error ? err.message : String(err),
-        variant: "error",
-      });
-    } finally {
-      setBusyAction(false);
-    }
-  }
-
-  function getPromptTarget(forceRoot: boolean): { sessionID: string; label: string; prefill: string } | undefined {
-    const floor = selectedFloor();
-    if (!floor) return undefined;
-    const agent = selectedAgent();
-    const inv = selectedInvocation();
-
-    if (!forceRoot && inv) {
-      return {
-        sessionID: inv.sessionID,
-        label: inv.isRoot ? `${agent?.name ?? "root"}` : `${agent?.name} (${truncate(inv.title, 20)})`,
-        prefill: "",
-      };
-    }
-
-    const prefill = agent && agent.role === "subagent" ? `@${agent.name} ` : "";
-    return {
-      sessionID: floor.rootSessionID,
-      label: `root (${truncate(floor.title, 20)})`,
-      prefill,
-    };
-  }
-
-  async function startPrompt(forceRoot: boolean) {
-    if (busyAction() || dialogOpen()) return;
-    const target = getPromptTarget(forceRoot);
-    if (!target) return;
-
-    if (showChat()) {
-      setPromptForceRoot(forceRoot);
-      setPromptText(target.prefill);
-      setPrompting(true);
-      return;
-    }
-
-    setDialogOpen(true);
-    let answer: string | undefined;
-    try {
-      answer = await props.ctx.ui.dialog.prompt({
-        title: `Prompt → ${target.label}`,
-        placeholder: "Write instructions...",
-        value: target.prefill,
-      });
-    } finally {
-      setDialogOpen(false);
-    }
-    if (answer && answer.trim().length > 0) {
-      await submitPrompt(target.sessionID, answer);
-    }
-  }
-
-  async function archiveSelectedSession() {
-    const floor = selectedFloor();
-    if (!floor || busyAction()) return;
-    setBusyAction(true);
-    try {
-      await props.ctx.client.session.update({
-        sessionID: floor.rootSessionID,
-        archived: true,
-      });
-      props.ctx.ui.tabs.close(floor.rootSessionID);
-      triggerOfficeSync(props.ctx);
-      props.ctx.ui.toast.show({
-        title: officeName,
-        message: `Closed: ${truncate(floor.title, 30)}`,
-        variant: "info",
-      });
-    } catch (err) {
-      props.ctx.ui.toast.show({
-        title: "Close error",
-        message: err instanceof Error ? err.message : String(err),
-        variant: "error",
-      });
-    } finally {
-      setBusyAction(false);
-    }
-  }
-
-  async function interruptSelectedSession() {
-    const floor = selectedFloor();
-    if (!floor || busyAction()) return;
-    const inv = selectedInvocation();
-    const targetID =
-      inv && inv.status === "running" ? inv.sessionID : floor.rootSessionID;
-    setBusyAction(true);
-    try {
-      await props.ctx.client.session.interrupt({ sessionID: targetID });
-      triggerOfficeSync(props.ctx);
-      props.ctx.ui.toast.show({
-        title: officeName,
-        message: `Interrupted: ${truncate(floor.title, 30)}`,
-        variant: "warning",
-      });
-    } catch (err) {
-      props.ctx.ui.toast.show({
-        title: "Interrupt error",
-        message: err instanceof Error ? err.message : String(err),
-        variant: "error",
-      });
-    } finally {
-      setBusyAction(false);
-    }
-  }
-
-  async function deleteSelectedSession() {
-    const floor = selectedFloor();
-    if (!floor || busyAction() || dialogOpen()) return;
-    setDialogOpen(true);
-    let ok: boolean | undefined;
-    try {
-      ok = await props.ctx.ui.dialog.confirm({
-        title: "Delete session?",
-        message: `Permanently delete "${truncate(floor.title, 40)}" and its history?`,
-        label: { confirm: "Delete", cancel: "Cancel" },
-      });
-    } finally {
-      setDialogOpen(false);
-    }
-    if (!ok) return;
-    setBusyAction(true);
-    try {
-      await props.ctx.client.session.remove({ sessionID: floor.rootSessionID });
-      props.ctx.ui.tabs.close(floor.rootSessionID);
-      triggerOfficeSync(props.ctx);
-      props.ctx.ui.toast.show({
-        title: officeName,
-        message: `Deleted: ${truncate(floor.title, 30)}`,
-        variant: "warning",
-      });
-    } catch (err) {
-      props.ctx.ui.toast.show({
-        title: "Delete error",
-        message: err instanceof Error ? err.message : String(err),
-        variant: "error",
-      });
-    } finally {
-      setBusyAction(false);
-    }
   }
 
   function prevFloor() {
@@ -697,16 +509,16 @@ export function OfficePage(props: OfficePageProps) {
         run: () => chatScrollRef?.scrollTo(Infinity),
       },
       { id: "office.chat.toggle", bind: "c", run: () => setShowChat((v) => !v) },
-      { id: "office.prompt.i", bind: "i", run: () => { void startPrompt(false); } },
-      { id: "office.prompt.p", bind: "p", run: () => { void startPrompt(false); } },
-      { id: "office.prompt.root", bind: "shift+i", run: () => { void startPrompt(true); } },
-      { id: "office.session.archive", bind: "x", run: () => { void archiveSelectedSession(); } },
-      { id: "office.session.stop", bind: "s", run: () => { void interruptSelectedSession(); } },
-      { id: "office.session.delete", bind: "shift+d", run: () => { void deleteSelectedSession(); } },
+      { id: "office.prompt.i", bind: "i", run: () => { void actions.startPrompt(false); } },
+      { id: "office.prompt.p", bind: "p", run: () => { void actions.startPrompt(false); } },
+      { id: "office.prompt.root", bind: "shift+i", run: () => { void actions.startPrompt(true); } },
+      { id: "office.session.archive", bind: "x", run: () => { void actions.archiveSelectedSession(); } },
+      { id: "office.session.stop", bind: "s", run: () => { void actions.interruptSelectedSession(); } },
+      { id: "office.session.delete", bind: "shift+d", run: () => { void actions.deleteSelectedSession(); } },
       { id: "office.session.open", bind: "return", run: openSelectedSession },
-      { id: "office.perm.once", bind: "a", run: () => { void resolvePermission("once"); } },
-      { id: "office.perm.always", bind: "shift+a", run: () => { void resolvePermission("always"); } },
-      { id: "office.perm.reject", bind: "r", run: () => { void resolvePermission("reject"); } },
+      { id: "office.perm.once", bind: "a", run: () => { void actions.resolvePermission("once"); } },
+      { id: "office.perm.always", bind: "shift+a", run: () => { void actions.resolvePermission("always"); } },
+      { id: "office.perm.reject", bind: "r", run: () => { void actions.resolvePermission("reject"); } },
     ],
   }));
 
@@ -786,95 +598,18 @@ export function OfficePage(props: OfficePageProps) {
 
         {/* Main Split: Left Projects & Sessions + Right Office & Chat */}
         <box flexDirection="row" flexGrow={1} gap={1} paddingTop={1}>
-          {/* Projects & Sessions Sidebar */}
-          <box
-            flexDirection="column"
-            width={28}
-            flexShrink={0}
-            overflow="hidden"
-            border={true}
-            borderColor={t.border.base}
-            backgroundColor={t.background.raised.base}
-            paddingX={1}
-            title="Projects & Sessions"
-            titleColor={t.text.base}
-          >
-            <scrollbox
-              ref={(el: ScrollBoxRenderable) => {
-                sidebarScrollRef = el;
-              }}
-              flexGrow={1}
-              scrollY={true}
-            >
-              <Show
-                when={buildings().length > 0}
-                fallback={<text fg={t.text.muted}>No active sessions.</text>}
-              >
-                <For each={buildings()}>
-                  {(building) => (
-                    <box flexDirection="column" gap={0} paddingBottom={1}>
-                      <text fg={t.text.base}>
-                        <b>{truncate(building.name, 23)}</b>
-                      </text>
-                      <For each={building.floors}>
-                        {(floor) => {
-                          const isSelected = () =>
-                            selectedFloor()?.rootSessionID === floor.rootSessionID;
-                          const hasPerm = () =>
-                            floor.permissions.length > 0 || floor.formsCount > 0;
-                          const badge = () => statusBadge(floor);
-                          const rowBg = () =>
-                            isSelected() ? t.background.raised.high : undefined;
-                          const rowFg = () => {
-                            if (hasPerm()) return t.text.feedback.warning.base;
-                            if (floor.status === "running") {
-                              return t.text.feedback.success.base;
-                            }
-                            if (isSelected()) return t.text.base;
-                            return t.text.muted;
-                          };
-                          const workingCount = () =>
-                            floor.agents.filter((a) => a.activity !== "idle").length;
+          <OfficeSidebar
+            ctx={props.ctx}
+            buildings={buildings()}
+            selectedFloor={selectedFloor()}
+            onScrollRef={(el) => {
+              sidebarScrollRef = el;
+            }}
+          />
 
-                          return (
-                            <box
-                              id={`floor-${floor.rootSessionID}`}
-                              flexDirection="column"
-                              backgroundColor={rowBg()}
-                              paddingX={0}
-                              paddingBottom={0}
-                            >
-                              <text fg={rowFg()}>
-                                {`${isSelected() ? ">" : " "} ${truncate(floor.title, 18)} ${badge()}`}
-                              </text>
-                              <text fg={t.text.faint}>
-                                {`   ${workingCount()}/${floor.agents.length} active · $${floor.cost.toFixed(3)}`}
-                              </text>
-                            </box>
-                          );
-                        }}
-                      </For>
-                    </box>
-                  )}
-                </For>
-              </Show>
-            </scrollbox>
-          </box>
-
-          {/* Right Pane: Isometric Office + Collapsible Agent Chat Inspector */}
           <box flexDirection="column" flexGrow={1} flexShrink={1} gap={1} overflow="hidden">
-            {/* Isometric Office Canvas Box */}
-            <box
-              flexDirection="column"
-              flexGrow={1}
-              flexShrink={1}
-              flexBasis={0}
-              minHeight={8}
-              overflow="hidden"
-              border={true}
-              borderColor={t.border.base}
-              backgroundColor={t.background.raised.base}
-              paddingX={1}
+            <OfficeCanvas
+              ctx={props.ctx}
               title={
                 selectedFloor()
                   ? `${selectedFloor()!.buildingName} · ${truncate(selectedFloor()!.title, 34)} (${
@@ -882,191 +617,24 @@ export function OfficePage(props: OfficePageProps) {
                     })`
                   : officeName
               }
-              titleColor={t.text.base}
-            >
-              <Show
-                when={selectedFloor()}
-                fallback={
-                  <box padding={2}>
-                    <text fg={t.text.muted}>
-                      Open or start a session in OpenCode to see your agents working here.
-                    </text>
-                  </box>
-                }
-              >
-                {(floor) => {
-                  const firstPerm = () => floor().permissions[0];
+              selectedFloor={selectedFloor()}
+              selectedAgentIdx={selectedAgentIdx()}
+              modalActive={modalActive()}
+              modalImage={modalImage()}
+              renderMode={renderMode}
+              placeholderFrame={placeholderFrame()}
+              frameImage={frameImage()}
+              canvasBoxHeight={canvasBoxSize().height}
+              onCanvasBoxRef={(el) => {
+                canvasBoxEl = el;
+                queueMicrotask(() => readActualCanvasBoxSize());
+              }}
+              onCanvasSizeChange={(el) => {
+                canvasBoxEl = el;
+                readActualCanvasBoxSize();
+              }}
+            />
 
-                  return (
-                    <box flexDirection="column" flexGrow={1} gap={0} overflow="hidden">
-                      <box
-                        ref={(el: BoxRenderable) => {
-                          canvasBoxEl = el;
-                          queueMicrotask(() => readActualCanvasBoxSize());
-                        }}
-                        onSizeChange={function (this: BoxRenderable) {
-                          canvasBoxEl = this;
-                          readActualCanvasBoxSize();
-                        }}
-                        flexGrow={1}
-                        flexShrink={1}
-                        flexBasis={0}
-                        overflow="hidden"
-                        alignItems="center"
-                        justifyContent="center"
-                      >
-                        <Show
-                          when={modalActive()}
-                          fallback={
-                            <Show
-                              when={
-                                renderMode.kind === "kitty-tmux-placeholder"
-                                  ? placeholderFrame()
-                                  : undefined
-                              }
-                              fallback={
-                                <Show
-                                  when={frameImage()}
-                                  fallback={
-                                    <text fg={t.text.muted}>
-                                      Unable to load office PNG assets.
-                                    </text>
-                                  }
-                                >
-                                  {(img) => (
-                                    <image
-                                      source={img()}
-                                      fit="fit"
-                                      protocol={
-                                        renderMode.kind === "native-image"
-                                          ? renderMode.protocol
-                                          : "auto"
-                                      }
-                                      width="100%"
-                                      height="100%"
-                                    />
-                                  )}
-                                </Show>
-                              }
-                            >
-                              {(ph) => (
-                                <box
-                                  flexDirection="column"
-                                  width={ph().cols}
-                                  height={Math.min(ph().rows, canvasBoxSize().height)}
-                                  overflow="hidden"
-                                >
-                                  <Index each={ph().lines.slice(0, canvasBoxSize().height)}>
-                                    {(line) => (
-                                      <text fg={ph().fg} wrapMode="none">
-                                        {line()}
-                                      </text>
-                                    )}
-                                  </Index>
-                                </box>
-                              )}
-                            </Show>
-                          }
-                        >
-                          <Show when={modalImage()} fallback={<box width="100%" height="100%" />}>
-                            {(img) => (
-                              <image
-                                source={img()}
-                                fit="fit"
-                                protocol="blocks"
-                                width="100%"
-                                height="100%"
-                              />
-                            )}
-                          </Show>
-                        </Show>
-                      </box>
-
-                      {/* Fixed Agent Roster Strip */}
-                      <box
-                        flexDirection="row"
-                        flexWrap="wrap"
-                        flexShrink={0}
-                        gap={0}
-                        border={["top"]}
-                        borderColor={t.border.base}
-                        paddingTop={0}
-                      >
-                        <For each={floor().agents}>
-                          {(agent, aIdx) => {
-                            const isSel = () => aIdx() === selectedAgentIdx();
-                            const runsTag = () =>
-                              agent.invocations.length > 1
-                                ? ` (${agent.invocations.length})`
-                                : "";
-                            return (
-                              <box
-                                flexDirection="row"
-                                gap={0}
-                                paddingRight={2}
-                                backgroundColor={
-                                  isSel() ? t.background.raised.high : undefined
-                                }
-                              >
-                                <text fg={agent.color}>{"● "}</text>
-                                <text fg={isSel() ? t.text.base : t.text.muted}>
-                                  {isSel() ? <b>{agent.name}</b> : agent.name}
-                                </text>
-                                <text fg={t.text.faint}>{runsTag()}</text>
-                                <text
-                                  fg={
-                                    agent.activity === "waiting_permission"
-                                      ? t.text.feedback.warning.base
-                                      : agent.activity === "idle"
-                                        ? t.text.faint
-                                        : t.text.feedback.success.base
-                                  }
-                                >
-                                  {`: ${activityLabel(agent.activity)}`}
-                                </text>
-                              </box>
-                            );
-                          }}
-                        </For>
-                      </box>
-
-                      {/* Inline Permission Alert Box */}
-                      <Show when={firstPerm()}>
-                        {(perm) => (
-                          <box
-                            flexDirection="column"
-                            flexShrink={0}
-                            border={true}
-                            borderColor={t.text.feedback.warning.base}
-                            backgroundColor={t.background.raised.high}
-                            paddingX={1}
-                          >
-                            <box flexDirection="row" gap={0}>
-                              <text fg={t.text.feedback.warning.base}>
-                                <b>{`+ PERMISSION REQUIRED (${perm().agentName})`}</b>
-                              </text>
-                              <Show when={floor().permissions.length > 1}>
-                                <text fg={t.text.muted}>
-                                  {`  (+${floor().permissions.length - 1} more)`}
-                                </text>
-                              </Show>
-                            </box>
-                            <text fg={t.text.base}>
-                              {truncate(perm().summary, 90)}
-                            </text>
-                            <text fg={t.text.muted}>
-                              {"[a] Allow once   [A] Allow always   [r] Reject   [Enter] Go to session"}
-                            </text>
-                          </box>
-                        )}
-                      </Show>
-                    </box>
-                  );
-                }}
-              </Show>
-            </box>
-
-            {/* Collapsible Conversation History & Prompt Bar */}
             <Show when={showChat() && selectedFloor()}>
               <OfficeChatPanel
                 ctx={props.ctx}
@@ -1084,13 +652,32 @@ export function OfficePage(props: OfficePageProps) {
                 hasInvocation={Boolean(selectedInvocation())}
                 prompting={prompting()}
                 promptText={promptText()}
-                promptTargetLabel={getPromptTarget(false)?.label ?? "session"}
-                promptPlaceholder={`Message ${getPromptTarget(promptForceRoot())?.label ?? "session"}... (Enter send, Esc cancel)`}
+                promptTargetLabel={
+                  getPromptTarget(
+                    selectedFloor(),
+                    selectedAgent(),
+                    selectedInvocation(),
+                    false
+                  )?.label ?? "session"
+                }
+                promptPlaceholder={`Message ${
+                  getPromptTarget(
+                    selectedFloor(),
+                    selectedAgent(),
+                    selectedInvocation(),
+                    promptForceRoot()
+                  )?.label ?? "session"
+                }... (Enter send, Esc cancel)`}
                 onPromptInput={(val) => setPromptText(val)}
                 onPromptSubmit={(val) => {
-                  const target = getPromptTarget(promptForceRoot());
+                  const target = getPromptTarget(
+                    selectedFloor(),
+                    selectedAgent(),
+                    selectedInvocation(),
+                    promptForceRoot()
+                  );
                   if (target) {
-                    void submitPrompt(target.sessionID, val);
+                    void actions.submitPrompt(target.sessionID, val);
                   }
                 }}
                 onScrollRef={(el) => {

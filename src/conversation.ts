@@ -1,4 +1,5 @@
 import type { SessionMessageInfo } from "@opencode/client";
+import { isRecord } from "./util.js";
 
 export interface ConversationEntry {
   id: string;
@@ -37,24 +38,20 @@ function wrapSegment(prefix: string, body: string, maxWidth: number): string[] {
 
 const NOISY_DELEGATION_TOOLS = new Set(["subagent", "task"]);
 
-function extractToolDetail(state: {
-  title?: unknown;
-  input?: unknown;
-  metadata?: unknown;
-}): string | undefined {
+function extractToolDetail(state: unknown): string | undefined {
+  if (!isRecord(state)) return undefined;
   if (typeof state.title === "string" && state.title.trim().length > 0) {
     return cleanLine(state.title);
   }
-  if (state.metadata && typeof state.metadata === "object") {
-    const metaTitle = (state.metadata as Record<string, unknown>).title;
+  if (isRecord(state.metadata)) {
+    const metaTitle = state.metadata.title;
     if (typeof metaTitle === "string" && metaTitle.trim().length > 0) {
       return cleanLine(metaTitle);
     }
   }
-  if (state.input && typeof state.input === "object") {
-    const inp = state.input as Record<string, unknown>;
+  if (isRecord(state.input)) {
     for (const key of ["filePath", "path", "command", "pattern", "query", "url", "description"]) {
-      const val = inp[key];
+      const val = state.input[key];
       if (typeof val === "string" && val.trim().length > 0) {
         return cleanLine(val);
       }
@@ -110,7 +107,7 @@ export function formatConversationLines(
               : st === "error"
                 ? "✗"
                 : "✓";
-          const title = extractToolDetail(part.state as Record<string, unknown>);
+          const title = extractToolDetail(part.state);
           const detail = title ? ` — ${title}` : "";
           entries.push({
             id: `${msg.id}:tool:${pIdx}`,
@@ -215,7 +212,7 @@ export function extractConversationBlocks(
               : st === "error"
                 ? "✗"
                 : "✓";
-          const title = extractToolDetail(part.state as Record<string, unknown>);
+          const title = extractToolDetail(part.state);
           blocks.push({
             id: `${msg.id}:tool:${pIdx}`,
             kind: "tool",

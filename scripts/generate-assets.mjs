@@ -1,984 +1,494 @@
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
 const assetsDir = path.join(rootDir, "assets");
+const uiDir = path.join(assetsDir, "ui");
+const floorsDir = path.join(assetsDir, "floors");
+const spritesDir = path.join(assetsDir, "sprites");
 
-const WIDTH = 320;
-const HEIGHT = 176;
+const FLOOR_WIDTH = 576;
+const FLOOR_HEIGHT = 240;
+const SPRITE_WIDTH = 36;
+const SPRITE_HEIGHT = 44;
 
-function findAtelierCommand() {
-  if (process.env.ATELIER_BIN) {
-    return { bin: process.env.ATELIER_BIN, prefixArgs: [] };
-  }
-  try {
-    execFileSync("atelier", ["--version"], { stdio: "ignore" });
-    return { bin: "atelier", prefixArgs: [] };
-  } catch {
-    return { bin: "nix", prefixArgs: ["develop", "-c", "atelier"] };
-  }
-}
-
-const atelierCmd = findAtelierCommand();
-
-function callAtelier(homeDir, tool, payload) {
-  const stdout = execFileSync(
-    atelierCmd.bin,
-    [...atelierCmd.prefixArgs, "call", "--home", homeDir, tool, JSON.stringify(payload)],
-    { cwd: rootDir, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }
-  );
-  return JSON.parse(stdout);
-}
-
-function applyOps(homeDir, docId, ops) {
-  for (let i = 0; i < ops.length; i += 200) {
-    const chunk = ops.slice(i, i + 200);
-    callAtelier(homeDir, "doc_apply", {
-      doc_id: docId,
-      ops: chunk,
-    });
-  }
-}
-
-function isoFloorDiamondOps(cx, topY, rx, ry, theme) {
-  const ops = [];
-  const gridN = 8;
-
-  // Back-left wall
-  const wallH = 34;
-  ops.push({
-    name: "doc_draw",
-    arguments: {
-      op: "polygon",
-      layer: 0,
-      frame: 0,
-      fill: true,
-      color: theme.wallLeft,
-      points: [
-        [cx - rx, topY + ry],
-        [cx, topY],
-        [cx, topY - wallH],
-        [cx - rx, topY + ry - wallH],
-      ],
-    },
-  });
-
-  // Back-right wall
-  ops.push({
-    name: "doc_draw",
-    arguments: {
-      op: "polygon",
-      layer: 0,
-      frame: 0,
-      fill: true,
-      color: theme.wallRight,
-      points: [
-        [cx, topY],
-        [cx + rx, topY + ry],
-        [cx + rx, topY + ry - wallH],
-        [cx, topY - wallH],
-      ],
-    },
-  });
-
-  // Wall top cap + trim
-  ops.push({
-    name: "doc_draw",
-    arguments: {
-      op: "line",
-      layer: 0,
-      frame: 0,
-      x0: cx - rx,
-      y0: topY + ry - wallH,
-      x1: cx,
-      y1: topY - wallH,
-      color: "#111827",
-    },
-  });
-  ops.push({
-    name: "doc_draw",
-    arguments: {
-      op: "line",
-      layer: 0,
-      frame: 0,
-      x0: cx,
-      y0: topY - wallH,
-      x1: cx + rx,
-      y1: topY + ry - wallH,
-      color: "#111827",
-    },
-  });
-  ops.push({
-    name: "doc_draw",
-    arguments: {
-      op: "line",
-      layer: 0,
-      frame: 0,
-      x0: cx,
-      y0: topY - wallH,
-      x1: cx,
-      y1: topY,
-      color: theme.wallTrim,
-    },
-  });
-
-  // Baseboard trim
-  ops.push({
-    name: "doc_draw",
-    arguments: {
-      op: "line",
-      layer: 0,
-      frame: 0,
-      x0: cx - rx,
-      y0: topY + ry - 2,
-      x1: cx,
-      y1: topY - 2,
-      color: theme.wallTrim,
-    },
-  });
-  ops.push({
-    name: "doc_draw",
-    arguments: {
-      op: "line",
-      layer: 0,
-      frame: 0,
-      x0: cx,
-      y0: topY - 2,
-      x1: cx + rx,
-      y1: topY + ry - 2,
-      color: theme.wallTrim,
-    },
-  });
-
-  // 8x8 isometric floor diamond tiles
-  for (let gx = 0; gx < gridN; gx++) {
-    for (let gy = 0; gy < gridN; gy++) {
-      const u0 = gx / gridN;
-      const u1 = (gx + 1) / gridN;
-      const v0 = gy / gridN;
-      const v1 = (gy + 1) / gridN;
-      const pt = (u, v) => [
-        Math.round(cx + (u - v) * rx),
-        Math.round(topY + (u + v) * ry),
-      ];
-      const color = (gx + gy) % 2 === 0 ? theme.floorA : theme.floorB;
-      ops.push({
-        name: "doc_draw",
-        arguments: {
-          op: "polygon",
-          layer: 0,
-          frame: 0,
-          fill: true,
-          color,
-          points: [pt(u0, v0), pt(u1, v0), pt(u1, v1), pt(u0, v1)],
-        },
-      });
-    }
-  }
-
-  // Cutaway exterior facade under front edges
-  const baseH = 10;
-  ops.push({
-    name: "doc_draw",
-    arguments: {
-      op: "polygon",
-      layer: 0,
-      frame: 0,
-      fill: true,
-      color: theme.extLeft,
-      points: [
-        [cx - rx, topY + ry],
-        [cx, topY + 2 * ry],
-        [cx, topY + 2 * ry + baseH],
-        [cx - rx, topY + ry + baseH],
-      ],
-    },
-  });
-  ops.push({
-    name: "doc_draw",
-    arguments: {
-      op: "polygon",
-      layer: 0,
-      frame: 0,
-      fill: true,
-      color: theme.extRight,
-      points: [
-        [cx, topY + 2 * ry],
-        [cx + rx, topY + ry],
-        [cx + rx, topY + ry + baseH],
-        [cx, topY + 2 * ry + baseH],
-      ],
-    },
-  });
-  ops.push({
-    name: "doc_draw",
-    arguments: {
-      op: "line",
-      layer: 0,
-      frame: 0,
-      x0: cx - rx,
-      y0: topY + ry,
-      x1: cx,
-      y1: topY + 2 * ry,
-      color: "#111827",
-    },
-  });
-  ops.push({
-    name: "doc_draw",
-    arguments: {
-      op: "line",
-      layer: 0,
-      frame: 0,
-      x0: cx,
-      y0: topY + 2 * ry,
-      x1: cx + rx,
-      y1: topY + ry,
-      color: "#111827",
-    },
-  });
-
-  // Angled windows on both back walls
-  for (const side of [-1, 1]) {
-    for (let w = 0; w < 2; w++) {
-      const t0 = 0.22 + w * 0.34;
-      const t1 = t0 + 0.22;
-      const x0 = Math.round(cx + side * t0 * rx);
-      const x1 = Math.round(cx + side * t1 * rx);
-      const y0 = Math.round(topY + t0 * ry);
-      const y1 = Math.round(topY + t1 * ry);
-
-      ops.push({
-        name: "doc_draw",
-        arguments: {
-          op: "polygon",
-          layer: 0,
-          frame: 0,
-          fill: true,
-          color: theme.windowSky,
-          points: [
-            [x0, y0 - 30],
-            [x1, y1 - 30],
-            [x1, y1 - 12],
-            [x0, y0 - 12],
-          ],
-        },
-      });
-      ops.push({
-        name: "doc_draw",
-        arguments: {
-          op: "polygon",
-          layer: 0,
-          frame: 0,
-          fill: false,
-          color: "#334155",
-          points: [
-            [x0, y0 - 30],
-            [x1, y1 - 30],
-            [x1, y1 - 12],
-            [x0, y0 - 12],
-          ],
-        },
-      });
-      // Window reflection highlight
-      const mx = Math.round((x0 + x1) / 2);
-      const my = Math.round((y0 + y1) / 2) - 21;
-      ops.push({
-        name: "doc_draw",
-        arguments: {
-          op: "line",
-          layer: 0,
-          frame: 0,
-          x0: mx - 3,
-          y0: my - 4,
-          x1: mx + 3,
-          y1: my + 4,
-          color: theme.windowHighlight,
-        },
-      });
-    }
-  }
-
-  return ops;
-}
-
-function isoBoxOps(cx, cy, rx, ry, h, top, left, right, outline = "#111827") {
-  const ops = [
-    {
-      name: "doc_draw",
-      arguments: {
-        op: "polygon",
-        layer: 0,
-        frame: 0,
-        fill: true,
-        color: top,
-        points: [
-          [cx, cy - ry],
-          [cx + rx, cy],
-          [cx, cy + ry],
-          [cx - rx, cy],
-        ],
-      },
-    },
-    {
-      name: "doc_draw",
-      arguments: {
-        op: "polygon",
-        layer: 0,
-        frame: 0,
-        fill: true,
-        color: left,
-        points: [
-          [cx - rx, cy],
-          [cx, cy + ry],
-          [cx, cy + ry + h],
-          [cx - rx, cy + h],
-        ],
-      },
-    },
-    {
-      name: "doc_draw",
-      arguments: {
-        op: "polygon",
-        layer: 0,
-        frame: 0,
-        fill: true,
-        color: right,
-        points: [
-          [cx, cy + ry],
-          [cx + rx, cy],
-          [cx + rx, cy + h],
-          [cx, cy + ry + h],
-        ],
-      },
-    },
-  ];
-
-  if (outline) {
-    ops.push(
-      {
-        name: "doc_draw",
-        arguments: {
-          op: "polygon",
-          layer: 0,
-          frame: 0,
-          fill: false,
-          color: outline,
-          points: [
-            [cx, cy - ry],
-            [cx + rx, cy],
-            [cx, cy + ry],
-            [cx - rx, cy],
-          ],
-        },
-      },
-      {
-        name: "doc_draw",
-        arguments: {
-          op: "line",
-          layer: 0,
-          frame: 0,
-          x0: cx - rx,
-          y0: cy,
-          x1: cx - rx,
-          y1: cy + h,
-          color: outline,
-        },
-      },
-      {
-        name: "doc_draw",
-        arguments: {
-          op: "line",
-          layer: 0,
-          frame: 0,
-          x0: cx,
-          y0: cy + ry,
-          x1: cx,
-          y1: cy + ry + h,
-          color: outline,
-        },
-      },
-      {
-        name: "doc_draw",
-        arguments: {
-          op: "line",
-          layer: 0,
-          frame: 0,
-          x0: cx + rx,
-          y0: cy,
-          x1: cx + rx,
-          y1: cy + h,
-          color: outline,
-        },
-      },
-      {
-        name: "doc_draw",
-        arguments: {
-          op: "line",
-          layer: 0,
-          frame: 0,
-          x0: cx - rx,
-          y0: cy + h,
-          x1: cx,
-          y1: cy + ry + h,
-          color: outline,
-        },
-      },
-      {
-        name: "doc_draw",
-        arguments: {
-          op: "line",
-          layer: 0,
-          frame: 0,
-          x0: cx,
-          y0: cy + ry + h,
-          x1: cx + rx,
-          y1: cy + h,
-          color: outline,
-        },
-      }
-    );
-  }
-  return ops;
-}
-
-const DESK_ANCHORS = [
-  { x: 86, y: 76 },
-  { x: 116, y: 91 },
-  { x: 146, y: 106 },
-  { x: 176, y: 121 },
-  { x: 60, y: 94 },
-  { x: 90, y: 109 },
-  { x: 120, y: 124 },
-  { x: 150, y: 139 },
+const FLOORS = ["startup-loft.png", "executive-suite.png", "cyber-ops.png"];
+const ROLES = [
+  "orchestrator",
+  "analyst",
+  "scout",
+  "implementer",
+  "tester",
+  "reviewer",
+  "documenter",
+  "default",
 ];
 
-const VENDING_GRID = [
-  "..OOOOOOOOOOOO..",
-  ".ORRRRRRRRRRRRO.",
-  ".ORGGGGGGGGGGRO.",
-  ".ORGYYYYGGGGGRO.",
-  ".ORGGGGGGGGGGRO.",
-  ".ORBBBBBBBBBBRO.",
-  ".ORRRRRRRRRRRRO.",
-  ".ORROOOOOOOORRO.",
-  ".ORRODDDDDDORRO.",
-  ".ORROOOOOOOORRO.",
-  ".ORRRRRRRRRRRRO.",
-  "..OOOOOOOOOOOO..",
-];
+// Shared UI palette (high contrast on both sunlit loft & dark cyber-ops)
+const PALETTE = {
+  outline: [20, 25, 35, 255],
+  paper: [248, 250, 252, 255],
+  shade: [203, 213, 225, 255],
+  goldBright: [253, 224, 71, 255],
+  goldMid: [250, 204, 21, 255],
+  goldDark: [202, 138, 4, 255],
+  red: [239, 68, 68, 255],
+  redBright: [254, 226, 226, 255],
+  amber: [245, 158, 11, 255],
+  violet: [139, 92, 246, 255],
+  cyan: [14, 165, 233, 255],
+  cyanBright: [56, 189, 248, 255],
+  emerald: [16, 185, 129, 255],
+  emeraldBright: [52, 211, 153, 255],
+  indigo: [99, 102, 241, 255],
+  slate: [71, 85, 105, 255],
+};
 
-const WHITEBOARD_GRID = [
-  "OOOOOOOOOOOOOOOOOO",
-  "OWWWWWWWWWWWWWWWWO",
-  "OWWRRWWBBBBWWWWWWWO",
-  "OWWWWWWWWWGGWWWWWO",
-  "OWWWYYWWWWWWWWWWWO",
-  "OOOOOOOOOOOOOOOOOO",
-  "...O..........O...",
-  "...O..........O...",
-];
+// --- Minimal pure-Node PNG encoder & validator ---
+const CRC_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) {
+    c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  CRC_TABLE[n] = c >>> 0;
+}
 
-const AQUARIUM_GRID = [
-  "..OOOOOOOOOOOO..",
-  ".OKKKKKKKKKKKKO.",
-  ".OKCCCCCCCCCCKO.",
-  ".OKCCBBCCCCCCKO.",
-  ".OKCCCCCCGGCCKO.",
-  ".OKGGGGGGGGGGKO.",
-  ".OKKKKKKKKKKKKO.",
-  "..OOOOOOOOOOOO..",
-];
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
 
-const PLANT_GRID = [
-  "...OOOOOO...",
-  "..OLLLLLLO..",
-  ".OLLDDDDLLO.",
-  ".OLDDDDDDLO.",
-  "..OODDDDOO..",
-  "...OPPPPO...",
-  "...OPPPPO...",
-  "....OOOO....",
-];
+function pngChunk(type, data) {
+  const len = Buffer.alloc(4);
+  len.writeUInt32BE(data.length, 0);
+  const typeBuf = Buffer.from(type, "ascii");
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+  return Buffer.concat([len, typeBuf, data, crcBuf]);
+}
 
-function buildFloor(homeDir, theme, outPath) {
-  const doc = callAtelier(homeDir, "doc_new", {
-    name: theme.id,
-    width: WIDTH,
-    height: HEIGHT,
-  });
-  const docId = doc.doc_id;
+function encodePngRgba(width, height, rgba) {
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
 
-  const ops = [
-    {
-      name: "doc_draw",
-      arguments: { op: "fill_cel", layer: 0, frame: 0, color: theme.bg },
-    },
-    ...isoFloorDiamondOps(160, 34, 134, 67, theme),
-  ];
-
-  // Whiteboard at back center
-  ops.push({
-    name: "doc_paint_grid",
-    arguments: {
-      layer: 0,
-      frame: 0,
-      x: 150,
-      y: 10,
-      rows: WHITEBOARD_GRID,
-      legend: {
-        O: "#334155",
-        W: "#f8fafc",
-        R: "#ef4444",
-        B: "#3b82f6",
-        G: "#22c55e",
-        Y: "#eab308",
-      },
-    },
-  });
-
-  // Left corner feature prop
-  if (theme.prop === "vending") {
-    ops.push({
-      name: "doc_paint_grid",
-      arguments: {
-        layer: 0,
-        frame: 0,
-        x: 24,
-        y: 62,
-        rows: VENDING_GRID,
-        legend: {
-          O: "#111827",
-          R: "#dc2626",
-          G: "#4ade80",
-          Y: "#facc15",
-          B: "#38bdf8",
-          D: "#1e293b",
-        },
-      },
-    });
-  } else if (theme.prop === "server") {
-    ops.push(...isoBoxOps(32, 66, 9, 5, 20, "#334155", "#1e293b", "#0f172a"));
-    ops.push({
-      name: "doc_draw",
-      arguments: { op: "rect", layer: 0, frame: 0, x0: 26, y0: 71, x1: 30, y1: 73, color: "#22c55e" },
-    });
-    ops.push({
-      name: "doc_draw",
-      arguments: { op: "rect", layer: 0, frame: 0, x0: 26, y0: 77, x1: 30, y1: 79, color: "#38bdf8" },
-    });
-  } else {
-    ops.push(...isoBoxOps(32, 66, 10, 5, 18, "#92400e", "#78350f", "#451a03"));
-    ops.push({
-      name: "doc_draw",
-      arguments: { op: "rect", layer: 0, frame: 0, x0: 26, y0: 71, x1: 29, y1: 74, color: "#ef4444" },
-    });
-    ops.push({
-      name: "doc_draw",
-      arguments: { op: "rect", layer: 0, frame: 0, x0: 30, y0: 72, x1: 33, y1: 75, color: "#3b82f6" },
-    });
+  const stride = width * 4;
+  const raw = Buffer.alloc((stride + 1) * height);
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * (stride + 1);
+    raw[rowStart] = 0; // filter None
+    Buffer.from(rgba.buffer, rgba.byteOffset + y * stride, stride).copy(raw, rowStart + 1);
   }
 
-  // Plants
-  const plantLegend = {
-    O: "#111827",
-    L: "#22c55e",
-    D: "#15803d",
-    P: "#b45309",
+  const idat = zlib.deflateSync(raw, { level: 9 });
+  return Buffer.concat([
+    signature,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", idat),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function makeCanvas(width, height) {
+  return {
+    width,
+    height,
+    data: new Uint8Array(width * height * 4),
   };
-  ops.push({
-    name: "doc_paint_grid",
-    arguments: { layer: 0, frame: 0, x: 42, y: 54, rows: PLANT_GRID, legend: plantLegend },
-  });
-  ops.push({
-    name: "doc_paint_grid",
-    arguments: { layer: 0, frame: 0, x: 264, y: 60, rows: PLANT_GRID, legend: plantLegend },
-  });
-
-  // Aquarium at bottom right
-  ops.push({
-    name: "doc_paint_grid",
-    arguments: {
-      layer: 0,
-      frame: 0,
-      x: 194,
-      y: 138,
-      rows: AQUARIUM_GRID,
-      legend: {
-        O: "#111827",
-        K: "#334155",
-        C: "#38bdf8",
-        B: "#f97316",
-        G: "#4ade80",
-      },
-    },
-  });
-
-  // Lounge benches + glass coffee table on right side
-  ops.push(...isoBoxOps(240, 82, 16, 8, 5, theme.loungeWood, theme.loungeSide, "#1e1b18"));
-  ops.push(...isoBoxOps(254, 94, 14, 7, 5, "#bae6fd", "#7dd3fc", "#38bdf8"));
-  ops.push(...isoBoxOps(268, 106, 16, 8, 5, theme.loungeWood, theme.loungeSide, "#1e1b18"));
-
-  // 8 Isometric desks with chairs, mats & monitors
-  for (const d of DESK_ANCHORS) {
-    // Chair behind desk
-    ops.push(...isoBoxOps(d.x - 4, d.y - 4, 6, 3, 5, "#475569", "#334155", "#1e293b"));
-    // Desk
-    ops.push(...isoBoxOps(d.x, d.y, 14, 7, 8, theme.deskTop, theme.deskLeft, theme.deskRight));
-    // Green/cyan desk mat
-    ops.push({
-      name: "doc_draw",
-      arguments: {
-        op: "polygon",
-        layer: 0,
-        frame: 0,
-        fill: true,
-        color: theme.deskMat,
-        points: [
-          [d.x - 1, d.y - 1],
-          [d.x + 5, d.y + 1],
-          [d.x - 1, d.y + 3],
-          [d.x - 7, d.y + 1],
-        ],
-      },
-    });
-    // Monitor
-    ops.push(...isoBoxOps(d.x + 3, d.y - 6, 5, 2, 6, "#334155", "#1e293b", "#0f172a"));
-    ops.push({
-      name: "doc_draw",
-      arguments: {
-        op: "rect",
-        layer: 0,
-        frame: 0,
-        x0: d.x - 1,
-        y0: d.y - 5,
-        x1: d.x + 3,
-        y1: d.y - 1,
-        color: theme.monitorScreen,
-      },
-    });
-  }
-
-  applyOps(homeDir, docId, ops);
-  callAtelier(homeDir, "doc_export", {
-    doc_id: docId,
-    op: "sheet",
-    out_path: outPath,
-    scale: 1,
-    color_mode: "rgba",
-  });
 }
 
-const CHARACTER_BASE = [
-  "......OOOOOOOO......",
-  ".....OHhhhhhhHO.....",
-  "....OHHHHHHHHHHO....",
-  "....OHSSSSSSSSHO....",
-  "....OHSEESSSEESHO...",
-  "....OHSSSSSSSSHO....",
-  ".....OSSSSSSSSO.....",
-  "......OOKKKKOO......",
-  "....OOCCCCCCCCOO....",
-  "...OOCCCCCCCCCCOO...",
-  "...OCOCCCCCOCOCCO...",
-  "...OCOCCCCCOCOCCO...",
-  "...O..OCCCCCCOO.O...",
-  "......OPPPPPPO......",
-  "......OPP..PPO......",
-  "......OBB..BBO......",
-];
-
-const AGENT_SPECS = [
-  { id: "orchestrator", color: "#8b5cf6", hair: "#1e1b4b", skin: "#f3c6a5", accessory: "headset" },
-  { id: "analyst", color: "#38bdf8", hair: "#3f2314", skin: "#e8b48e", accessory: "glasses-cyan" },
-  { id: "scout", color: "#22d3ee", hair: "#713f12", skin: "#f3c6a5", accessory: "cap" },
-  { id: "implementer", color: "#34d399", hair: "#0f172a", skin: "#d49a6a", accessory: "headphones" },
-  { id: "tester", color: "#f472b6", hair: "#581c87", skin: "#f7d5ba", accessory: "goggles" },
-  { id: "reviewer", color: "#fbbf24", hair: "#1e1b4b", skin: "#e8b48e", accessory: "glasses-amber" },
-  { id: "documenter", color: "#a78bfa", hair: "#9a3412", skin: "#f3c6a5", accessory: "beret" },
-  { id: "default", color: "#64748b", hair: "#334155", skin: "#f3c6a5", accessory: "none" },
-];
-
-function buildSprite(homeDir, spec, outPath) {
-  const rows = CHARACTER_BASE.slice();
-  let accColor = "#94a3b8";
-
-  if (spec.accessory === "headset") {
-    rows[4] = "...OAASEESSSEESO....";
-    accColor = "#cbd5e1";
-  } else if (spec.accessory === "glasses-cyan") {
-    rows[4] = "...OOAASEESSAAEOO...";
-    accColor = "#38bdf8";
-  } else if (spec.accessory === "glasses-amber") {
-    rows[4] = "...OOAASEESSAAEOO...";
-    accColor = "#fbbf24";
-  } else if (spec.accessory === "cap") {
-    rows[1] = "....OOOOOOOOOOOO....";
-    rows[2] = "...OAAAAAAAAAAAAO...";
-    accColor = "#f59e0b";
-  } else if (spec.accessory === "headphones") {
-    rows[2] = "...OAAHHHHHHAAO.....";
-    rows[3] = "...OAHSSSSSSHAO.....";
-    accColor = "#e2e8f0";
-  } else if (spec.accessory === "goggles") {
-    rows[3] = "....OAAAAAAAAO......";
-    accColor = "#67e8f9";
-  } else if (spec.accessory === "beret") {
-    rows[0] = "....OOOOOOOOOO......";
-    rows[1] = "...OAAAAAAAAAAO.....";
-    accColor = "#f43f5e";
-  }
-
-  const doc = callAtelier(homeDir, "doc_new", {
-    name: `sprite-${spec.id}`,
-    width: 20,
-    height: 24,
-  });
-
-  applyOps(homeDir, doc.doc_id, [
-    {
-      name: "doc_paint_grid",
-      arguments: {
-        layer: 0,
-        frame: 0,
-        x: 0,
-        y: 4,
-        rows,
-        legend: {
-          O: "#111827",
-          H: spec.hair,
-          h: "#f8fafc",
-          S: spec.skin,
-          E: "#0f172a",
-          A: accColor,
-          C: spec.color,
-          K: "#f8fafc",
-          P: "#1e293b",
-          B: "#0f172a",
-        },
-      },
-    },
-  ]);
-
-  callAtelier(homeDir, "doc_export", {
-    doc_id: doc.doc_id,
-    op: "sheet",
-    out_path: outPath,
-    scale: 1,
-    color_mode: "rgba",
-  });
+function setPx(canvas, x, y, color) {
+  const ix = Math.round(x);
+  const iy = Math.round(y);
+  if (ix < 0 || iy < 0 || ix >= canvas.width || iy >= canvas.height) return;
+  const idx = (iy * canvas.width + ix) * 4;
+  canvas.data[idx] = color[0];
+  canvas.data[idx + 1] = color[1];
+  canvas.data[idx + 2] = color[2];
+  canvas.data[idx + 3] = color[3];
 }
 
-function buildUiBubble(homeDir, name, width, height, rows, legend, outPath) {
-  const doc = callAtelier(homeDir, "doc_new", { name, width, height });
-  applyOps(homeDir, doc.doc_id, [
-    {
-      name: "doc_paint_grid",
-      arguments: { layer: 0, frame: 0, x: 0, y: 0, rows, legend },
-    },
-  ]);
-  callAtelier(homeDir, "doc_export", {
-    doc_id: doc.doc_id,
-    op: "sheet",
-    out_path: outPath,
-    scale: 1,
-    color_mode: "rgba",
-  });
+function fillRect(canvas, x, y, w, h, color) {
+  for (let dy = 0; dy < h; dy++) {
+    for (let dx = 0; dx < w; dx++) {
+      setPx(canvas, x + dx, y + dy, color);
+    }
+  }
+}
+
+function drawSpeechBubbleBase(w, h, fillColor, borderColor = PALETTE.outline, shadeColor = PALETTE.shade) {
+  const c = makeCanvas(w, h);
+  const bodyH = h - 3;
+  for (let y = 0; y < bodyH; y++) {
+    for (let x = 0; x < w; x++) {
+      const isCorner =
+        (x === 0 || x === w - 1) && (y === 0 || y === bodyH - 1);
+      if (isCorner) continue;
+      const isBorder =
+        x === 0 ||
+        x === w - 1 ||
+        y === 0 ||
+        y === bodyH - 1 ||
+        ((x === 1 || x === w - 2) && (y === 1 || y === bodyH - 2));
+      if (isBorder) {
+        setPx(c, x, y, borderColor);
+      } else if (y === bodyH - 2) {
+        setPx(c, x, y, shadeColor);
+      } else {
+        setPx(c, x, y, fillColor);
+      }
+    }
+  }
+  // 2px pointer tail at bottom center-left
+  const tx = Math.floor(w * 0.35);
+  fillRect(c, tx, bodyH - 1, 4, 1, fillColor);
+  setPx(c, tx - 1, bodyH, borderColor);
+  fillRect(c, tx, bodyH, 3, 1, fillColor);
+  setPx(c, tx + 3, bodyH, borderColor);
+  setPx(c, tx, bodyH + 1, borderColor);
+  setPx(c, tx + 1, bodyH + 1, fillColor);
+  setPx(c, tx + 2, bodyH + 1, borderColor);
+  setPx(c, tx + 1, bodyH + 2, borderColor);
+  return c;
+}
+
+function drawCloudBubbleBase(w, h) {
+  const c = makeCanvas(w, h);
+  const bodyH = h - 4;
+  for (let y = 0; y < bodyH; y++) {
+    for (let x = 0; x < w; x++) {
+      const nx = (x + 0.5 - w / 2) / (w / 2 - 0.5);
+      const ny = (y + 0.5 - bodyH / 2) / (bodyH / 2 - 0.5);
+      const d = nx * nx + ny * ny;
+      if (d <= 1.02) {
+        if (d >= 0.72) {
+          setPx(c, x, y, PALETTE.outline);
+        } else if (ny > 0.45) {
+          setPx(c, x, y, PALETTE.shade);
+        } else {
+          setPx(c, x, y, PALETTE.paper);
+        }
+      }
+    }
+  }
+  // Thought dots
+  fillRect(c, 5, h - 4, 3, 2, PALETTE.outline);
+  setPx(c, 6, h - 4, PALETTE.paper);
+  fillRect(c, 3, h - 2, 2, 2, PALETTE.outline);
+  return c;
+}
+
+function generateContactShadow() {
+  const w = 30;
+  const h = 8;
+  const c = makeCanvas(w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const nx = (x + 0.5 - w / 2) / (w / 2);
+      const ny = (y + 0.5 - h / 2) / (h / 2);
+      const d = nx * nx + ny * ny;
+      if (d < 1.0) {
+        const alpha = Math.round((1.0 - d) * 115);
+        setPx(c, x, y, [10, 14, 22, alpha]);
+      }
+    }
+  }
+  return c;
+}
+
+function generateSelectRing() {
+  const w = 34;
+  const h = 12;
+  const c = makeCanvas(w, h);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const nx = (x + 0.5 - w / 2) / (w / 2 - 1);
+      const ny = (y + 0.5 - h / 2) / (h / 2 - 1);
+      const d = nx * nx + ny * ny;
+      if (d >= 0.48 && d <= 1.08) {
+        if (d < 0.60 || d > 0.96) {
+          setPx(c, x, y, PALETTE.outline);
+        } else if (ny > 0.2) {
+          setPx(c, x, y, PALETTE.goldDark);
+        } else {
+          setPx(c, x, y, PALETTE.goldBright);
+        }
+      }
+    }
+  }
+  return c;
+}
+
+function generateSelectArrow(offsetY) {
+  const w = 16;
+  const h = 12;
+  const c = makeCanvas(w, h);
+  const rows = [
+    [6, 4],
+    [6, 4],
+    [2, 12],
+    [3, 10],
+    [4, 8],
+    [5, 6],
+    [6, 4],
+    [7, 2],
+  ];
+  // Outline
+  for (let r = 0; r < rows.length; r++) {
+    const [sx, len] = rows[r];
+    const y = r + 1 + offsetY;
+    fillRect(c, sx - 1, y - 1, len + 2, 3, PALETTE.outline);
+  }
+  // Gold fill
+  for (let r = 0; r < rows.length; r++) {
+    const [sx, len] = rows[r];
+    const y = r + 1 + offsetY;
+    fillRect(c, sx, y, len, 1, r < 3 ? PALETTE.goldBright : PALETTE.goldMid);
+  }
+  return c;
+}
+
+function generatePerm(frame) {
+  const bg = frame === 1 ? PALETTE.red : PALETTE.amber;
+  const c = drawSpeechBubbleBase(24, 18, bg, PALETTE.outline, PALETTE.red);
+  // 2px bold '!'
+  fillRect(c, 10, 3, 4, 7, PALETTE.outline);
+  fillRect(c, 11, 3, 2, 6, PALETTE.paper);
+  fillRect(c, 10, 11, 4, 3, PALETTE.outline);
+  fillRect(c, 11, 11, 2, 2, PALETTE.paper);
+  return c;
+}
+
+function generateQuestion(frame) {
+  const bg = frame === 1 ? PALETTE.violet : PALETTE.indigo;
+  const c = drawSpeechBubbleBase(24, 18, bg, PALETTE.outline, PALETTE.indigo);
+  // 2px bold '?'
+  fillRect(c, 9, 3, 6, 2, PALETTE.paper);
+  fillRect(c, 13, 5, 2, 3, PALETTE.paper);
+  fillRect(c, 11, 7, 2, 3, PALETTE.paper);
+  fillRect(c, 11, 11, 2, 2, PALETTE.paper);
+  return c;
+}
+
+function generateEdit(frame) {
+  const c = drawSpeechBubbleBase(24, 18, PALETTE.paper);
+  const accent = PALETTE.cyan;
+  if (frame === 1) {
+    // '<>' / code brackets (2px strokes)
+    fillRect(c, 5, 6, 2, 2, accent);
+    fillRect(c, 7, 4, 2, 2, accent);
+    fillRect(c, 7, 8, 2, 2, accent);
+    fillRect(c, 11, 4, 2, 6, PALETTE.outline);
+    fillRect(c, 17, 6, 2, 2, accent);
+    fillRect(c, 15, 4, 2, 2, accent);
+    fillRect(c, 15, 8, 2, 2, accent);
+  } else {
+    // Pencil writing stroke
+    fillRect(c, 5, 10, 14, 2, PALETTE.shade);
+    fillRect(c, 6, 8, 6, 2, accent);
+    fillRect(c, 10, 6, 6, 2, PALETTE.amber);
+    fillRect(c, 14, 4, 4, 2, PALETTE.goldBright);
+  }
+  return c;
+}
+
+function generateRun(frame) {
+  const c = drawSpeechBubbleBase(24, 18, PALETTE.outline, PALETTE.outline, PALETTE.slate);
+  // Emerald '>_' prompt
+  fillRect(c, 5, 5, 2, 2, PALETTE.emeraldBright);
+  fillRect(c, 7, 7, 2, 2, PALETTE.emeraldBright);
+  fillRect(c, 5, 9, 2, 2, PALETTE.emeraldBright);
+  if (frame === 1) {
+    fillRect(c, 11, 9, 7, 2, PALETTE.emeraldBright);
+  } else {
+    fillRect(c, 11, 5, 5, 6, PALETTE.emerald);
+  }
+  return c;
+}
+
+function generateRead(frame) {
+  const c = drawSpeechBubbleBase(24, 18, PALETTE.paper);
+  // Open book / document lines (2px thick)
+  fillRect(c, 4, 4, 7, 8, PALETTE.cyanBright);
+  fillRect(c, 13, 4, 7, 8, PALETTE.cyanBright);
+  fillRect(c, 11, 4, 2, 8, PALETTE.outline);
+  fillRect(c, 5, 5, 5, 1, PALETTE.paper);
+  fillRect(c, 5, 7, 5, 1, PALETTE.paper);
+  fillRect(c, 14, 5, 5, 1, PALETTE.paper);
+  fillRect(c, 14, 7, 5, 1, PALETTE.paper);
+  // Moving scan highlight
+  const scanY = frame === 1 ? 6 : 9;
+  fillRect(c, 5, scanY, 5, 2, PALETTE.amber);
+  fillRect(c, 14, scanY, 5, 2, PALETTE.amber);
+  return c;
+}
+
+function generateSearch(frame) {
+  const c = drawSpeechBubbleBase(24, 18, PALETTE.paper);
+  const ox = frame === 1 ? 0 : 2;
+  // 2px-stroke magnifying glass
+  fillRect(c, 6 + ox, 3, 6, 2, PALETTE.amber);
+  fillRect(c, 6 + ox, 9, 6, 2, PALETTE.amber);
+  fillRect(c, 5 + ox, 4, 2, 6, PALETTE.amber);
+  fillRect(c, 11 + ox, 4, 2, 6, PALETTE.amber);
+  fillRect(c, 7 + ox, 5, 4, 4, PALETTE.cyanBright);
+  fillRect(c, 12 + ox, 9, 3, 2, PALETTE.outline);
+  fillRect(c, 14 + ox, 11, 3, 2, PALETTE.outline);
+  return c;
+}
+
+function generateThink(frame) {
+  const c = drawCloudBubbleBase(24, 18);
+  const dots = [6, 11, 16];
+  for (let i = 0; i < frame; i++) {
+    fillRect(c, dots[i], 5, 3, 3, PALETTE.indigo);
+  }
+  return c;
+}
+
+function generateSleep(frame) {
+  const c = drawCloudBubbleBase(24, 18);
+  // Crisp 2px-thick 'z' letters
+  if (frame >= 1) {
+    fillRect(c, 5, 7, 4, 2, PALETTE.slate);
+    fillRect(c, 6, 9, 2, 1, PALETTE.slate);
+    fillRect(c, 5, 10, 4, 2, PALETTE.slate);
+  }
+  if (frame >= 2) {
+    fillRect(c, 10, 5, 4, 2, PALETTE.indigo);
+    fillRect(c, 11, 7, 2, 1, PALETTE.indigo);
+    fillRect(c, 10, 8, 4, 2, PALETTE.indigo);
+  }
+  if (frame >= 3) {
+    fillRect(c, 15, 3, 5, 2, PALETTE.violet);
+    fillRect(c, 16, 5, 3, 1, PALETTE.violet);
+    fillRect(c, 15, 6, 5, 2, PALETTE.violet);
+  }
+  return c;
+}
+
+function generateWork(frame) {
+  const c = drawSpeechBubbleBase(24, 18, PALETTE.paper);
+  const colors = [PALETTE.cyan, PALETTE.emerald, PALETTE.amber];
+  for (let i = 0; i < 3; i++) {
+    const col = i === frame - 1 ? colors[i] : PALETTE.shade;
+    fillRect(c, 5 + i * 5, 6, 4, 4, col);
+  }
+  return c;
+}
+
+function writeCanvasPng(filePath, canvas) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, encodePngRgba(canvas.width, canvas.height, canvas.data));
+}
+
+function readPngHeaderAndIdat(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (!buf.subarray(0, 8).equals(pngSig)) {
+    throw new Error(`Invalid PNG signature: ${filePath}`);
+  }
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  const idatParts = [];
+  let offset = 8;
+  while (offset + 12 <= buf.length) {
+    const len = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
+    if (type === "IDAT") {
+      idatParts.push(buf.subarray(offset + 8, offset + 8 + len));
+    }
+    offset += 12 + len;
+  }
+  const raw = zlib.inflateSync(Buffer.concat(idatParts));
+  return { width, height, raw };
+}
+
+function validateBaseAssets() {
+  for (const floorFile of FLOORS) {
+    const full = path.join(floorsDir, floorFile);
+    const { width, height } = readPngHeaderAndIdat(full);
+    if (width !== FLOOR_WIDTH || height !== FLOOR_HEIGHT) {
+      throw new Error(`${floorFile} expected ${FLOOR_WIDTH}x${FLOOR_HEIGHT}, got ${width}x${height}`);
+    }
+  }
+
+  for (const role of ROLES) {
+    const w1 = readPngHeaderAndIdat(path.join(spritesDir, `${role}-work-1.png`));
+    const w2 = readPngHeaderAndIdat(path.join(spritesDir, `${role}-work-2.png`));
+    const i1 = readPngHeaderAndIdat(path.join(spritesDir, `${role}-idle-1.png`));
+    const i2 = readPngHeaderAndIdat(path.join(spritesDir, `${role}-idle-2.png`));
+
+    for (const [label, info] of [
+      [`${role}-work-1`, w1],
+      [`${role}-work-2`, w2],
+      [`${role}-idle-1`, i1],
+      [`${role}-idle-2`, i2],
+    ]) {
+      if (info.width !== SPRITE_WIDTH || info.height !== SPRITE_HEIGHT) {
+        throw new Error(`${label} expected ${SPRITE_WIDTH}x${SPRITE_HEIGHT}, got ${info.width}x${info.height}`);
+      }
+    }
+
+    const workDiff = w1.raw.reduce((acc, b, idx) => acc + (b !== w2.raw[idx] ? 1 : 0), 0);
+    const idleDiff = i1.raw.reduce((acc, b, idx) => acc + (b !== i2.raw[idx] ? 1 : 0), 0);
+    if (workDiff / w1.raw.length < 0.05) {
+      throw new Error(`${role} work frames differ by less than 5%`);
+    }
+    if (idleDiff / i1.raw.length < 0.05) {
+      throw new Error(`${role} idle frames differ by less than 5%`);
+    }
+  }
 }
 
 function main() {
-  fs.mkdirSync(path.join(assetsDir, "floors"), { recursive: true });
-  fs.mkdirSync(path.join(assetsDir, "sprites"), { recursive: true });
-  fs.mkdirSync(path.join(assetsDir, "ui"), { recursive: true });
+  const uiAssets = [
+    ["contact-shadow.png", generateContactShadow()],
+    ["select-ring.png", generateSelectRing()],
+    ["select-arrow-1.png", generateSelectArrow(0)],
+    ["select-arrow-2.png", generateSelectArrow(1)],
+    ["perm-1.png", generatePerm(1)],
+    ["perm-2.png", generatePerm(2)],
+    ["question-1.png", generateQuestion(1)],
+    ["question-2.png", generateQuestion(2)],
+    ["edit-1.png", generateEdit(1)],
+    ["edit-2.png", generateEdit(2)],
+    ["run-1.png", generateRun(1)],
+    ["run-2.png", generateRun(2)],
+    ["read-1.png", generateRead(1)],
+    ["read-2.png", generateRead(2)],
+    ["search-1.png", generateSearch(1)],
+    ["search-2.png", generateSearch(2)],
+    ["think-1.png", generateThink(1)],
+    ["think-2.png", generateThink(2)],
+    ["think-3.png", generateThink(3)],
+    ["sleep-1.png", generateSleep(1)],
+    ["sleep-2.png", generateSleep(2)],
+    ["sleep-3.png", generateSleep(3)],
+    ["work-1.png", generateWork(1)],
+    ["work-2.png", generateWork(2)],
+    ["work-3.png", generateWork(3)],
+  ];
 
-  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "atelier-home-"));
-  try {
-    const floorThemes = [
-      {
-        id: "startup-loft",
-        bg: "#1e293b",
-        wallLeft: "#cbd5e1",
-        wallRight: "#e2e8f0",
-        wallTrim: "#94a3b8",
-        extLeft: "#7c2d12",
-        extRight: "#451a03",
-        floorA: "#854d27",
-        floorB: "#78421f",
-        windowSky: "#38bdf8",
-        windowHighlight: "#e0f2fe",
-        deskTop: "#d6b892",
-        deskLeft: "#9a7b56",
-        deskRight: "#7d603f",
-        deskMat: "#16a34a",
-        monitorScreen: "#38bdf8",
-        loungeWood: "#78350f",
-        loungeSide: "#451a03",
-        prop: "vending",
-      },
-      {
-        id: "cyber-ops",
-        bg: "#090d16",
-        wallLeft: "#1e293b",
-        wallRight: "#273549",
-        wallTrim: "#0284c7",
-        extLeft: "#1e293b",
-        extRight: "#0f172a",
-        floorA: "#162032",
-        floorB: "#1e293b",
-        windowSky: "#020617",
-        windowHighlight: "#fef08a",
-        deskTop: "#475569",
-        deskLeft: "#334155",
-        deskRight: "#1e293b",
-        deskMat: "#06b6d4",
-        monitorScreen: "#22c55e",
-        loungeWood: "#334155",
-        loungeSide: "#1e293b",
-        prop: "server",
-      },
-      {
-        id: "executive-suite",
-        bg: "#171412",
-        wallLeft: "#44403c",
-        wallRight: "#57534e",
-        wallTrim: "#d97706",
-        extLeft: "#57534e",
-        extRight: "#292524",
-        floorA: "#5c3a21",
-        floorB: "#4e301a",
-        windowSky: "#0f172a",
-        windowHighlight: "#fde047",
-        deskTop: "#b45309",
-        deskLeft: "#78350f",
-        deskRight: "#451a03",
-        deskMat: "#15803d",
-        monitorScreen: "#60a5fa",
-        loungeWood: "#713f12",
-        loungeSide: "#422006",
-        prop: "bookshelf",
-      },
-    ];
-
-    for (const theme of floorThemes) {
-      const outPath = path.join(assetsDir, "floors", `${theme.id}.png`);
-      buildFloor(tmpHome, theme, outPath);
-      console.log(`Exported ${outPath}`);
-    }
-
-    for (const spec of AGENT_SPECS) {
-      const outPath = path.join(assetsDir, "sprites", `${spec.id}.png`);
-      buildSprite(tmpHome, spec, outPath);
-      console.log(`Exported ${outPath}`);
-    }
-
-    buildUiBubble(
-      tmpHome,
-      "bubble-permission",
-      16,
-      10,
-      [
-        "..OOOOOOOOOOOO..",
-        ".OWWWWWWWWWWWWO.",
-        "OWWWWW.RR.WWWWWO",
-        "OWWWWW.RR.WWWWWO",
-        "OWWWWW....WWWWWO",
-        "OWWWWW.RR.WWWWWO",
-        ".OWWWWWWWWWWWWO.",
-        "..OOOOOWWOOOOO..",
-        "......OOWO......",
-        ".......OO.......",
-      ],
-      { O: "#111827", W: "#fef2f2", R: "#dc2626" },
-      path.join(assetsDir, "ui", "bubble-permission.png")
-    );
-
-    buildUiBubble(
-      tmpHome,
-      "bubble-question",
-      16,
-      10,
-      [
-        "..OOOOOOOOOOOO..",
-        ".OWWWWWWWWWWWWO.",
-        "OWWWWWAAAAWWWWWO",
-        "OWWWWW...AWWWWWO",
-        "OWWWWW..AAWWWWWO",
-        "OWWWWW..A.WWWWWO",
-        ".OWWWWWWWWWWWWO.",
-        "..OOOOOWWOOOOO..",
-        "......OOWO......",
-        ".......OO.......",
-      ],
-      { O: "#111827", W: "#fefce8", A: "#ca8a04" },
-      path.join(assetsDir, "ui", "bubble-question.png")
-    );
-
-    buildUiBubble(
-      tmpHome,
-      "bubble-working",
-      16,
-      10,
-      [
-        "..OOOOOOOOOOOO..",
-        ".OWWWWWWWWWWWWO.",
-        "OWWW.AAAAAA.WWWO",
-        "OWWW.AAAA.WWWWWO",
-        "OWWW.AAAAAA.WWWO",
-        ".OWWWWWWWWWWWWO.",
-        "..OOOOOWWOOOOO..",
-        "......OOWO......",
-        ".......OO.......",
-        "................",
-      ],
-      { O: "#111827", W: "#f8fafc", A: "#10b981" },
-      path.join(assetsDir, "ui", "bubble-working.png")
-    );
-
-    buildUiBubble(
-      tmpHome,
-      "bubble-thinking",
-      16,
-      10,
-      [
-        "..OOOOOOOOOOOO..",
-        ".OWWWWWWWWWWWWO.",
-        "OWWW.A..A..AWWWO",
-        "OWWWWWWWWWWWWWWO",
-        ".OWWWWWWWWWWWWO.",
-        "..OOOOOWWOOOOO..",
-        "......OOWO......",
-        ".......OO.......",
-        "................",
-        "................",
-      ],
-      { O: "#111827", W: "#f8fafc", A: "#64748b" },
-      path.join(assetsDir, "ui", "bubble-thinking.png")
-    );
-
-    buildUiBubble(
-      tmpHome,
-      "select-arrow",
-      10,
-      6,
-      [
-        "OOOOOOOOOO",
-        "OYYYYYYYYO",
-        ".OYYYYYYO.",
-        "..OYYYYO..",
-        "...OYYO...",
-        "....OO....",
-      ],
-      { O: "#111827", Y: "#facc15" },
-      path.join(assetsDir, "ui", "select-arrow.png")
-    );
-
-    console.log("All Atelier assets exported.");
-  } finally {
-    fs.rmSync(tmpHome, { recursive: true, force: true });
+  for (const [name, canvas] of uiAssets) {
+    writeCanvasPng(path.join(uiDir, name), canvas);
   }
+
+  validateBaseAssets();
+  console.log(`Generated ${uiAssets.length} UI PNGs and validated ${FLOORS.length} floors + ${ROLES.length * 4} sprites.`);
 }
 
 main();

@@ -6,20 +6,30 @@ export type OfficeRenderMode =
   | { kind: "kitty-tmux-placeholder" }
   | { kind: "native-image"; protocol: ImageRenderProtocol };
 
-function isImageProtocol(value: unknown): value is ImageRenderProtocol {
-  return value === "kitty" || value === "sixel" || value === "blocks";
+let cachedTmuxPassthrough: boolean | undefined;
+
+export function parseImageProtocol(value: unknown): ImageRenderProtocol | undefined {
+  return value === "kitty" || value === "sixel" || value === "blocks" ? value : undefined;
+}
+
+export function resetTmuxPassthroughCache(): void {
+  cachedTmuxPassthrough = undefined;
 }
 
 export function detectTmuxPassthrough(): boolean {
+  if (cachedTmuxPassthrough !== undefined) {
+    return cachedTmuxPassthrough;
+  }
   try {
     const out = execFileSync("tmux", ["show-option", "-gv", "allow-passthrough"], {
       encoding: "utf8",
       timeout: 250,
     }).trim();
-    return out === "on" || out === "all";
+    cachedTmuxPassthrough = out === "on" || out === "all";
   } catch {
-    return false;
+    cachedTmuxPassthrough = false;
   }
+  return cachedTmuxPassthrough;
 }
 
 export function selectOfficeRenderMode(input: {
@@ -28,8 +38,9 @@ export function selectOfficeRenderMode(input: {
   optionProtocol?: unknown;
   tmuxPassthrough: boolean;
 }): OfficeRenderMode {
-  if (isImageProtocol(input.optionProtocol)) {
-    return { kind: "native-image", protocol: input.optionProtocol };
+  const parsedProtocol = parseImageProtocol(input.optionProtocol);
+  if (parsedProtocol) {
+    return { kind: "native-image", protocol: parsedProtocol };
   }
 
   if (input.capabilities?.image_protocol && input.capabilities.image_protocol !== "auto") {

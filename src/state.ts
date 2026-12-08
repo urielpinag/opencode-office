@@ -17,6 +17,7 @@ import type {
   OfficeFloor,
   PendingPermission,
 } from "./types.js";
+import { assertNever } from "./util.js";
 
 const FALLBACK_PALETTE = [
   "#8b5cf6",
@@ -122,6 +123,8 @@ export function activityLabel(activity: AgentActivity): string {
       return "thinking";
     case "idle":
       return "idle";
+    default:
+      return assertNever(activity, "Unhandled AgentActivity");
   }
 }
 
